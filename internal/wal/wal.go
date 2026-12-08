@@ -411,7 +411,7 @@ func replay(f *os.File) (uint64, bool, error) {
 	if _, err := io.ReadFull(f, m); err != nil {
 		return 0, false, err
 	}
-	useV2 := true
+	var useV2 bool
 	switch string(m) {
 	case string(magicV2):
 		useV2 = true
@@ -470,7 +470,7 @@ func Scan(path string, fn func(e Entry) error) error {
 	if _, err := io.ReadFull(f, m); err != nil {
 		return err
 	}
-	useV2 := true
+	var useV2 bool
 	switch string(m) {
 	case string(magicV2):
 		useV2 = true
