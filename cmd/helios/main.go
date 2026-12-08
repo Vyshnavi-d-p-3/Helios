@@ -74,6 +74,31 @@ func runRetentionBackground(ctx context.Context, eng *engine.Engine, cfg config.
 	}
 }
 
+// runCompactionBackground merges L0 SSTables once their count reaches
+// -l0-compaction-threshold. Without this, SSTable count grows with every
+// memtable flush and every query fans out across all of them; compaction only
+// ever happened if an operator called POST /api/v1/compact by hand.
+func runCompactionBackground(ctx context.Context, eng *engine.Engine, cfg config.Config) {
+	t := time.NewTicker(cfg.CompactionCheckInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			before := eng.SSTCount()
+			did, err := eng.MaybeCompactL0()
+			if err != nil {
+				log.Printf("compaction: %v", err)
+				continue
+			}
+			if did {
+				log.Printf("compaction: merged %d sstable file(s) into 1", before)
+			}
+		}
+	}
+}
+
 // Version is set at build time (e.g. -ldflags "-X main.Version=0.1.0").
 var Version = "dev"
 
@@ -147,6 +172,9 @@ func main() {
 	if cfg.RetentionPeriod > 0 {
 		go runRetentionInitialDelay(runCtx, eng)
 	}
+	if cfg.L0CompactionThreshold > 0 && cfg.CompactionCheckInterval > 0 {
+		go runCompactionBackground(runCtx, eng, cfg)
+	}
 
 	h := &api.Handler{Eng: eng, Version: Version, Cluster: cnode}
 	if cfg.AnomalyEnabled {
@@ -197,6 +225,9 @@ func main() {
 		Version, cfg.NodeID, eng.MemLen(), eng.NextWALSeq())
 	if cfg.RetentionPeriod > 0 && cfg.RetentionGCTickInterval > 0 {
 		log.Printf("retention: background GC every %s (max SST age %s)", cfg.RetentionGCTickInterval, cfg.RetentionPeriod)
+	}
+	if cfg.L0CompactionThreshold > 0 && cfg.CompactionCheckInterval > 0 {
+		log.Printf("compaction: background check every %s (threshold %d sstables)", cfg.CompactionCheckInterval, cfg.L0CompactionThreshold)
 	}
 	if cfg.MaxQueryWindow > 0 {
 		log.Printf("max query window: %s", cfg.MaxQueryWindow)

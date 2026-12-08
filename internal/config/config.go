@@ -25,7 +25,6 @@ type Config struct {
 	NodeID string
 
 	HTTPAddr string
-	GRPCAddr string
 	RaftAddr string
 
 	Peers      []string
@@ -39,8 +38,14 @@ type Config struct {
 	WALSyncMode     string
 	WALSyncInterval time.Duration
 
+	// L0CompactionThreshold is the number of on-disk SSTables that triggers a
+	// background compaction. 0 disables automatic compaction, leaving only
+	// POST /api/v1/compact.
 	L0CompactionThreshold int
-	MaxLevels             int
+
+	// CompactionCheckInterval is how often the SSTable count is checked
+	// against L0CompactionThreshold. 0 disables automatic compaction.
+	CompactionCheckInterval time.Duration
 
 	// Retention: drop SSTables whose MaxTime is older than this.
 	// 0 disables retention (all data kept indefinitely).
@@ -82,7 +87,6 @@ func DefaultConfig() Config {
 	return Config{
 		NodeID:                  "helios-1",
 		HTTPAddr:                ":8080",
-		GRPCAddr:                ":9090",
 		RaftAddr:                ":7000",
 		ShardCount:              1, // single-shard by default; explicit opt-in to multi-shard
 		Bootstrap:               false,
@@ -91,7 +95,7 @@ func DefaultConfig() Config {
 		WALSyncMode:             "batch",
 		WALSyncInterval:         10 * time.Millisecond,
 		L0CompactionThreshold:   4,
-		MaxLevels:               4,
+		CompactionCheckInterval: 30 * time.Second,
 		RetentionPeriod:         30 * 24 * time.Hour, // 30 days
 		RetentionGCTickInterval: 1 * time.Hour,
 		MaxSeriesPerMetric:      100_000,
@@ -130,7 +134,6 @@ func ParseArgs(fs *flag.FlagSet, args []string) (Config, error) {
 	var peersStr string
 	fs.StringVar(&cfg.NodeID, "node-id", cfg.NodeID, "Unique node identifier")
 	fs.StringVar(&cfg.HTTPAddr, "http-addr", cfg.HTTPAddr, "HTTP API listen address")
-	fs.StringVar(&cfg.GRPCAddr, "grpc-addr", cfg.GRPCAddr, "gRPC listen address")
 	fs.StringVar(&cfg.RaftAddr, "raft-addr", cfg.RaftAddr, "Raft transport listen address")
 	fs.IntVar(&cfg.ShardCount, "shard-count", cfg.ShardCount, "Number of shards (1 = single-shard, replicated)")
 	fs.BoolVar(&cfg.Bootstrap, "bootstrap", cfg.Bootstrap, "Bootstrap a new Raft cluster")
@@ -139,8 +142,8 @@ func ParseArgs(fs *flag.FlagSet, args []string) (Config, error) {
 	fs.Int64Var(&cfg.MemtableMaxSize, "memtable-max-size", cfg.MemtableMaxSize, "Max memtable size in bytes")
 	fs.StringVar(&cfg.WALSyncMode, "wal-sync-mode", cfg.WALSyncMode, "WAL sync mode: immediate|batch")
 	fs.DurationVar(&cfg.WALSyncInterval, "wal-sync-interval", cfg.WALSyncInterval, "Batch sync interval")
-	fs.IntVar(&cfg.L0CompactionThreshold, "l0-compaction-threshold", cfg.L0CompactionThreshold, "L0 SSTable count trigger")
-	fs.IntVar(&cfg.MaxLevels, "max-levels", cfg.MaxLevels, "Maximum SSTable levels")
+	fs.IntVar(&cfg.L0CompactionThreshold, "l0-compaction-threshold", cfg.L0CompactionThreshold, "Compact when the on-disk SSTable count reaches this; 0 = off")
+	fs.DurationVar(&cfg.CompactionCheckInterval, "compaction-check-interval", cfg.CompactionCheckInterval, "How often to check the SSTable count against -l0-compaction-threshold; 0 = off")
 	fs.DurationVar(&cfg.RetentionPeriod, "retention-period", cfg.RetentionPeriod, "Drop data older than this; 0 = unlimited")
 	fs.DurationVar(&cfg.RetentionGCTickInterval, "retention-gc-interval", cfg.RetentionGCTickInterval, "Background SST retention GC period; 0 = off")
 	fs.IntVar(&cfg.MaxSeriesPerMetric, "max-series-per-metric", cfg.MaxSeriesPerMetric, "Per-metric cardinality cap")
@@ -185,7 +188,6 @@ func (c *Config) applyEnv() {
 
 	getEnv("HELIOS_NODE_ID", func(v string) { c.NodeID = v })
 	getEnv("HELIOS_HTTP_ADDR", func(v string) { c.HTTPAddr = v })
-	getEnv("HELIOS_GRPC_ADDR", func(v string) { c.GRPCAddr = v })
 	getEnv("HELIOS_RAFT_ADDR", func(v string) { c.RaftAddr = v })
 	getEnv("HELIOS_DATA_DIR", func(v string) { c.DataDir = v })
 	getEnv("HELIOS_RAFT_DIR", func(v string) { c.RaftDataDir = v })
@@ -280,6 +282,12 @@ func (c Config) Validate() error {
 	}
 	if c.WALSyncMode != "immediate" && c.WALSyncMode != "batch" {
 		return fmt.Errorf("wal-sync-mode must be 'immediate' or 'batch', got %q", c.WALSyncMode)
+	}
+	if c.L0CompactionThreshold < 0 {
+		return fmt.Errorf("l0-compaction-threshold must be >= 0, got %d", c.L0CompactionThreshold)
+	}
+	if c.CompactionCheckInterval < 0 {
+		return fmt.Errorf("compaction-check-interval must be >= 0, got %v", c.CompactionCheckInterval)
 	}
 	if c.MaxQueryWindow < 0 {
 		return fmt.Errorf("max-query-window must be >= 0, got %v", c.MaxQueryWindow)

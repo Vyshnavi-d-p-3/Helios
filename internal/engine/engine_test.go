@@ -236,3 +236,93 @@ func TestEngine_CompactL0(t *testing.T) {
 		t.Fatalf("noop compact should keep 1 sst: %d", eng.SSTCount())
 	}
 }
+
+func TestEngine_MaybeCompactL0RespectsThreshold(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.DataDir = dir
+	cfg.L0CompactionThreshold = 3
+	eng, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	flushOne := func(ts int64) {
+		if err := eng.Write([]storage.Sample{{
+			Metric: "m", Labels: map[string]string{"k": "v"}, Timestamp: ts, Value: float64(ts),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := eng.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	flushOne(1)
+	flushOne(2)
+	if got := eng.SSTCount(); got != 2 {
+		t.Fatalf("sst count = %d, want 2", got)
+	}
+	// Below the threshold of 3, nothing should happen.
+	did, err := eng.MaybeCompactL0()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if did {
+		t.Fatal("compacted below threshold")
+	}
+	if got := eng.SSTCount(); got != 2 {
+		t.Fatalf("sst count changed below threshold: %d", got)
+	}
+
+	flushOne(3)
+	did, err = eng.MaybeCompactL0()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !did {
+		t.Fatal("did not compact at threshold")
+	}
+	if got := eng.SSTCount(); got != 1 {
+		t.Fatalf("sst count after compaction = %d, want 1", got)
+	}
+
+	// Compaction must preserve every point it merged.
+	for ts := int64(1); ts <= 3; ts++ {
+		got := eng.QueryRange(storage.SeriesKey("m", map[string]string{"k": "v"}), ts, ts)
+		if len(got) != 1 || got[0].Value != float64(ts) {
+			t.Fatalf("point ts=%d lost in compaction: %+v", ts, got)
+		}
+	}
+}
+
+func TestEngine_MaybeCompactL0DisabledByZeroThreshold(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.DataDir = dir
+	cfg.L0CompactionThreshold = 0
+	eng, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	for ts := int64(1); ts <= 3; ts++ {
+		if err := eng.Write([]storage.Sample{{
+			Metric: "m", Labels: map[string]string{"k": "v"}, Timestamp: ts, Value: 1,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := eng.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	did, err := eng.MaybeCompactL0()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if did || eng.SSTCount() != 3 {
+		t.Fatalf("threshold 0 should disable automatic compaction (did=%v count=%d)", did, eng.SSTCount())
+	}
+}
