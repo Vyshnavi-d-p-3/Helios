@@ -35,8 +35,11 @@ type Config struct {
 	// RaftDataDir is the directory for Raft log/snap stores. Empty means <data-dir>/raft.
 	RaftDataDir     string
 	MemtableMaxSize int64
-	WALSyncMode     string
-	WALSyncInterval time.Duration
+	// WALSyncMode is "immediate" (one fsync per append) or "group" (group
+	// commit: one fsync can cover every append buffered while the previous
+	// one was in flight). Both return only once the record is durable.
+	// "batch" is accepted as a historical alias for "group".
+	WALSyncMode string
 
 	// L0CompactionThreshold is the number of on-disk SSTables that triggers a
 	// background compaction. 0 disables automatic compaction, leaving only
@@ -92,8 +95,7 @@ func DefaultConfig() Config {
 		Bootstrap:               false,
 		DataDir:                 "./data",
 		MemtableMaxSize:         64 * 1024 * 1024,
-		WALSyncMode:             "batch",
-		WALSyncInterval:         10 * time.Millisecond,
+		WALSyncMode:             "group",
 		L0CompactionThreshold:   4,
 		CompactionCheckInterval: 30 * time.Second,
 		RetentionPeriod:         30 * 24 * time.Hour, // 30 days
@@ -140,8 +142,7 @@ func ParseArgs(fs *flag.FlagSet, args []string) (Config, error) {
 	fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "Data directory")
 	fs.StringVar(&cfg.RaftDataDir, "raft-data-dir", cfg.RaftDataDir, "Raft log/store directory; empty uses <data-dir>/raft")
 	fs.Int64Var(&cfg.MemtableMaxSize, "memtable-max-size", cfg.MemtableMaxSize, "Max memtable size in bytes")
-	fs.StringVar(&cfg.WALSyncMode, "wal-sync-mode", cfg.WALSyncMode, "WAL sync mode: immediate|batch")
-	fs.DurationVar(&cfg.WALSyncInterval, "wal-sync-interval", cfg.WALSyncInterval, "Batch sync interval")
+	fs.StringVar(&cfg.WALSyncMode, "wal-sync-mode", cfg.WALSyncMode, "WAL sync mode: immediate|group")
 	fs.IntVar(&cfg.L0CompactionThreshold, "l0-compaction-threshold", cfg.L0CompactionThreshold, "Compact when the on-disk SSTable count reaches this; 0 = off")
 	fs.DurationVar(&cfg.CompactionCheckInterval, "compaction-check-interval", cfg.CompactionCheckInterval, "How often to check the SSTable count against -l0-compaction-threshold; 0 = off")
 	fs.DurationVar(&cfg.RetentionPeriod, "retention-period", cfg.RetentionPeriod, "Drop data older than this; 0 = unlimited")
@@ -280,8 +281,8 @@ func (c Config) Validate() error {
 	if c.MemtableMaxSize < 1<<20 {
 		return fmt.Errorf("memtable-max-size must be >= 1MiB, got %d", c.MemtableMaxSize)
 	}
-	if c.WALSyncMode != "immediate" && c.WALSyncMode != "batch" {
-		return fmt.Errorf("wal-sync-mode must be 'immediate' or 'batch', got %q", c.WALSyncMode)
+	if c.WALSyncMode != "immediate" && c.WALSyncMode != "group" && c.WALSyncMode != "batch" {
+		return fmt.Errorf("wal-sync-mode must be 'immediate' or 'group', got %q", c.WALSyncMode)
 	}
 	if c.L0CompactionThreshold < 0 {
 		return fmt.Errorf("l0-compaction-threshold must be >= 0, got %d", c.L0CompactionThreshold)

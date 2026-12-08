@@ -25,6 +25,11 @@ var (
 	magicV2 = []byte{'H', 'L', 'W', '2'} // binary payloads
 )
 
+// ErrTruncated is returned to an Append that was still waiting for its fsync
+// when the log was truncated under it. The record is gone; the caller must
+// treat the write as not durable and retry it against the new log.
+var ErrTruncated = errors.New("wal: truncated while appending")
+
 // MaxRecordBytes caps a single record payload to bound allocations.
 const MaxRecordBytes = 32 << 20
 
@@ -36,7 +41,38 @@ type Entry struct {
 	Samples []storage.Sample `json:"samples"`
 }
 
-// WAL is a process-local write-ahead log. A single writer is assumed; use a mutex if sharing.
+// Sync modes for Options.SyncMode.
+const (
+	// SyncImmediate fsyncs inside every Append, one syscall per call. Simple,
+	// and the right choice for a single writer, but under concurrency N
+	// appends cost N fsyncs even though one would have covered them all.
+	SyncImmediate = "immediate"
+
+	// SyncGroup is group commit. An Append still returns only after its own
+	// bytes are durable, so the crash guarantee is identical to
+	// SyncImmediate — but concurrent appends that arrive while an fsync is
+	// in flight are covered by a single following fsync instead of queuing
+	// one each.
+	SyncGroup = "group"
+)
+
+// Options configures a WAL. The zero value means SyncImmediate.
+type Options struct {
+	// SyncMode is SyncImmediate or SyncGroup. "batch" is accepted as a
+	// historical alias for SyncGroup.
+	SyncMode string
+}
+
+func (o Options) normalized() string {
+	switch o.SyncMode {
+	case SyncGroup, "batch":
+		return SyncGroup
+	default:
+		return SyncImmediate
+	}
+}
+
+// WAL is a process-local write-ahead log, safe for concurrent Append.
 type WAL struct {
 	path string
 	mu   sync.Mutex
@@ -44,11 +80,39 @@ type WAL struct {
 	wb   *bufio.Writer
 	seq  uint64
 	v2   bool
+
+	syncMode string
+
+	// Group-commit state, all guarded by mu.
+	//
+	// pendingSeq is the highest sequence written into the buffer; syncedSeq
+	// the highest known durable. An Append returns once syncedSeq reaches its
+	// own sequence. Exactly one goroutine is the syncer at a time (syncing);
+	// the rest wait on cond and are woken when it reports what it covered.
+	cond       *sync.Cond
+	pendingSeq uint64
+	syncedSeq  uint64
+	syncing    bool
+	syncErr    error
+
+	// epoch increments on every Truncate. Truncate resets the sequence
+	// counter to zero, so a waiter blocked on a pre-truncate sequence could
+	// never be satisfied by post-truncate numbering: it would spin, becoming
+	// the syncer and issuing an fsync on every pass. Waiters compare the
+	// epoch they started in and give up if the log was truncated underneath
+	// them.
+	epoch uint64
 }
 
-// Open creates or opens the WAL at path, replays to discover the next sequence number,
-// and leaves the file positioned for appends.
+// Open creates or opens the WAL at path with the default sync mode
+// (SyncImmediate), replaying to discover the next sequence number.
 func Open(path string) (*WAL, error) {
+	return OpenWithOptions(path, Options{})
+}
+
+// OpenWithOptions creates or opens the WAL at path, replays to discover the
+// next sequence number, and leaves the file positioned for appends.
+func OpenWithOptions(path string, opts Options) (*WAL, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		return nil, err
 	}
@@ -82,28 +146,36 @@ func Open(path string) (*WAL, error) {
 			return nil, err
 		}
 		seq = lastSeq
-		return openReadyWAL(path, f, seq, useV2)
+		return openReadyWAL(path, f, seq, useV2, opts.normalized())
 	}
 	if _, err := f.Seek(0, io.SeekEnd); err != nil {
 		_ = f.Close()
 		return nil, err
 	}
-	return openReadyWAL(path, f, seq, true)
+	return openReadyWAL(path, f, seq, true, opts.normalized())
 }
 
-func openReadyWAL(path string, f *os.File, seq uint64, useV2 bool) (*WAL, error) {
+func openReadyWAL(path string, f *os.File, seq uint64, useV2 bool, syncMode string) (*WAL, error) {
 	if _, err := f.Seek(0, io.SeekEnd); err != nil {
 		_ = f.Close()
 		return nil, err
 	}
-	return &WAL{
-		path: path,
-		f:    f,
-		wb:   bufio.NewWriterSize(f, 1<<20),
-		seq:  seq,
-		v2:   useV2,
-	}, nil
+	w := &WAL{
+		path:       path,
+		f:          f,
+		wb:         bufio.NewWriterSize(f, 1<<20),
+		seq:        seq,
+		v2:         useV2,
+		syncMode:   syncMode,
+		pendingSeq: seq,
+		syncedSeq:  seq,
+	}
+	w.cond = sync.NewCond(&w.mu)
+	return w, nil
 }
+
+// SyncMode reports the effective sync mode.
+func (w *WAL) SyncMode() string { return w.syncMode }
 
 // Path returns the backing file path.
 func (w *WAL) Path() string { return w.path }
@@ -115,14 +187,23 @@ func (w *WAL) NextSeq() uint64 {
 	return w.seq + 1
 }
 
-// Append encodes a batch, writes a CRC32C-protected record, and syncs the file.
-// Sync follows config elsewhere; for now every append fsyncs (safe default).
+// Append encodes a batch, writes a CRC32C-protected record, and returns only
+// once that record is durable on disk.
+//
+// Both sync modes give the same guarantee: when Append returns nil, the record
+// survives a crash. They differ in how many fsyncs that costs. SyncImmediate
+// issues one per call. SyncGroup lets a single fsync cover every record
+// buffered while the previous one was in flight, which is where concurrent
+// writers stop queuing behind each other's syscalls.
 func (w *WAL) Append(samples []storage.Sample) (seq uint64, err error) {
 	if len(samples) == 0 {
 		return 0, errors.New("wal: empty batch")
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.f == nil {
+		return 0, errors.New("wal: closed")
+	}
 	w.seq++
 	seq = w.seq
 	var payload []byte
@@ -148,19 +229,101 @@ func (w *WAL) Append(samples []storage.Sample) (seq uint64, err error) {
 		w.seq--
 		return 0, err
 	}
-	if err := w.wb.Flush(); err != nil {
-		return 0, err
+	if seq > w.pendingSeq {
+		w.pendingSeq = seq
 	}
-	if err := w.f.Sync(); err != nil {
+
+	if w.syncMode == SyncImmediate {
+		if err := w.wb.Flush(); err != nil {
+			return 0, err
+		}
+		if err := w.f.Sync(); err != nil {
+			return 0, err
+		}
+		if seq > w.syncedSeq {
+			w.syncedSeq = seq
+		}
+		return seq, nil
+	}
+
+	if err := w.waitDurableLocked(seq); err != nil {
 		return 0, err
 	}
 	return seq, nil
+}
+
+// waitDurableLocked blocks until seq is fsynced. The caller holds w.mu and
+// still holds it on return.
+//
+// Whoever arrives and finds no sync in flight becomes the syncer for everyone
+// currently buffered. It captures pendingSeq first, flushes the buffer while
+// holding the lock (bufio is not safe for concurrent use), then releases the
+// lock across the fsync itself so later writers can keep buffering — they
+// simply are not covered by the in-flight sync, because the captured target
+// predates them. That is the whole of the batching effect.
+func (w *WAL) waitDurableLocked(seq uint64) error {
+	epoch := w.epoch
+	for {
+		if w.epoch != epoch {
+			return ErrTruncated
+		}
+		if w.syncErr != nil {
+			return w.syncErr
+		}
+		if w.syncedSeq >= seq {
+			return nil
+		}
+		if w.syncing {
+			w.cond.Wait()
+			continue
+		}
+		if w.f == nil {
+			return errors.New("wal: closed")
+		}
+
+		w.syncing = true
+		target := w.pendingSeq
+		f := w.f
+
+		err := w.wb.Flush()
+		if err == nil {
+			w.mu.Unlock()
+			err = f.Sync()
+			w.mu.Lock()
+		}
+
+		w.syncing = false
+		if err != nil {
+			// Record the failure for everyone waiting on this sync. A later
+			// Append starts clean: it will try its own sync and set or clear
+			// this again.
+			w.syncErr = err
+			w.cond.Broadcast()
+			return err
+		}
+		if target > w.syncedSeq {
+			w.syncedSeq = target
+		}
+		w.syncErr = nil
+		w.cond.Broadcast()
+	}
+}
+
+// drainSyncLocked waits for any in-flight fsync to finish so the file handle
+// can be swapped or closed from under it. The caller holds w.mu.
+func (w *WAL) drainSyncLocked() {
+	for w.syncing {
+		w.cond.Wait()
+	}
 }
 
 // Close flushes and closes the WAL.
 func (w *WAL) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	// An in-flight group-commit fsync holds this file handle with the lock
+	// released; closing it underneath would race.
+	w.drainSyncLocked()
 	if w.f == nil {
 		return nil
 	}
@@ -182,6 +345,7 @@ func (w *WAL) Close() error {
 func (w *WAL) Truncate() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.drainSyncLocked()
 	if w.f != nil {
 		if w.wb != nil {
 			_ = w.wb.Flush()
@@ -211,6 +375,11 @@ func (w *WAL) Truncate() error {
 	w.f = f
 	w.wb = bufio.NewWriterSize(f, 1<<20)
 	w.seq = 0
+	w.pendingSeq = 0
+	w.syncedSeq = 0
+	w.syncErr = nil
+	w.epoch++
+	w.cond.Broadcast()
 	w.v2 = true
 	return nil
 }

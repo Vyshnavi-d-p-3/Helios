@@ -59,7 +59,7 @@ func Open(cfg config.Config) (*Engine, error) {
 	}); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	w, err := wal.Open(walPath)
+	w, err := wal.OpenWithOptions(walPath, wal.Options{SyncMode: cfg.WALSyncMode})
 	if err != nil {
 		return nil, err
 	}
