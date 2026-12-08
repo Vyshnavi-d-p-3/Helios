@@ -1,16 +1,23 @@
 // Package promql implements the PromQL subset Helios supports.
 //
-// Supported in v1:
+// Supported:
 //   - Vector selectors with label matchers: foo{a="1", b!="2", c=~"3.*", d!~"x"}
 //   - Range vector selectors:               foo{...}[5m]
-//   - Aggregations:                         sum, count, avg, min, max [by (labels)]
+//   - Aggregations:                         sum, count, avg, min, max
+//     [by (labels) | without (labels)]
 //   - Range-vector functions:               rate, irate, increase, avg_over_time,
-//                                           sum_over_time, count_over_time,
-//                                           min_over_time, max_over_time
-//   - Numeric literals
+//     sum_over_time, count_over_time,
+//     min_over_time, max_over_time,
+//     stddev_over_time
+//   - Binary arithmetic:                    + - * / between scalars, between a
+//     scalar and a vector, and one-to-one
+//     between two vectors
+//   - Numeric literals and unary minus
 //
-// Not supported in v1 (intentionally):
-//   - Binary operators between vectors (a + b, a / b)
+// Not supported (intentionally):
+//   - Comparison and set operators (==, >, and, or, unless)
+//   - Modulo and exponentiation (%, ^)
+//   - on()/ignoring()/group_left/group_right vector matching modifiers
 //   - Subqueries: foo[5m:30s]
 //   - Histogram-specific functions (histogram_quantile, etc.)
 //   - String literals as expressions (only inside matchers)
@@ -22,6 +29,7 @@ package promql
 
 import (
 	"fmt"
+	"math"
 	"time"
 )
 
@@ -82,13 +90,86 @@ type FunctionCall struct {
 func (*FunctionCall) exprNode() {}
 
 // AggregateExpr aggregates over an inner expression with optional grouping.
+//
+// Grouping is one of three states:
+//   - HasWithout false and By empty: aggregate everything into one series.
+//   - HasWithout false and By non-empty: keep only the labels named in By.
+//   - HasWithout true: keep every label except those named in Without. Note
+//     that `without ()` is legal and keeps all labels, which is why the flag
+//     exists rather than inferring intent from a nil slice.
 type AggregateExpr struct {
-	Op    string   // "sum", "count", "avg", "min", "max"
-	Inner Expr
-	By    []string // empty means aggregate everything into one series
+	Op         string // "sum", "count", "avg", "min", "max"
+	Inner      Expr
+	By         []string
+	Without    []string
+	HasWithout bool
 }
 
 func (*AggregateExpr) exprNode() {}
+
+// BinOp is an arithmetic operator joining two expressions.
+type BinOp int
+
+const (
+	BinAdd BinOp = iota
+	BinSub
+	BinMul
+	BinDiv
+)
+
+func (o BinOp) String() string {
+	switch o {
+	case BinAdd:
+		return "+"
+	case BinSub:
+		return "-"
+	case BinMul:
+		return "*"
+	case BinDiv:
+		return "/"
+	}
+	return "?"
+}
+
+// Apply evaluates the operator on two float operands. Division by zero yields
+// ±Inf or NaN exactly as Prometheus does, rather than raising an error.
+func (o BinOp) Apply(l, r float64) float64 {
+	switch o {
+	case BinAdd:
+		return l + r
+	case BinSub:
+		return l - r
+	case BinMul:
+		return l * r
+	case BinDiv:
+		return l / r
+	}
+	return math.NaN()
+}
+
+// BinaryExpr is an arithmetic operation between two expressions. Either side
+// may be a scalar or an instant vector; see evalBinary for the matching rules.
+type BinaryExpr struct {
+	Op  BinOp
+	LHS Expr
+	RHS Expr
+}
+
+func (*BinaryExpr) exprNode() {}
+
+// IsScalar reports whether an expression evaluates to a scalar rather than an
+// instant vector. This is a static property of the AST, which matters because
+// a scalar and a single-series vector with no labels are indistinguishable
+// once evaluated.
+func IsScalar(e Expr) bool {
+	switch x := e.(type) {
+	case *NumberLiteral:
+		return true
+	case *BinaryExpr:
+		return IsScalar(x.LHS) && IsScalar(x.RHS)
+	}
+	return false
+}
 
 // NumberLiteral is a numeric scalar.
 type NumberLiteral struct {

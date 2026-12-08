@@ -470,5 +470,5 @@ func readLPString(payload []byte, off int) (string, int, error) {
 	return string(payload[off : off+n]), off + n, nil
 }
 
-func mathFloat64bits(v float64) uint64    { return math.Float64bits(v) }
+func mathFloat64bits(v float64) uint64     { return math.Float64bits(v) }
 func mathFloat64frombits(v uint64) float64 { return math.Float64frombits(v) }

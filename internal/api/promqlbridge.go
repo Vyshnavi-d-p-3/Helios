@@ -2,9 +2,9 @@
 // internal/promql.Engine interface.
 //
 // This indirection exists for two reasons:
-//   1. The promql package can be unit-tested with a fake engine (no FS/WAL).
-//   2. Future engines (a Raft-replicated coordinator, an in-memory test fixture)
-//      can satisfy promql.Engine without depending on the concrete engine type.
+//  1. The promql package can be unit-tested with a fake engine (no FS/WAL).
+//  2. Future engines (a Raft-replicated coordinator, an in-memory test fixture)
+//     can satisfy promql.Engine without depending on the concrete engine type.
 //
 // Add this file under internal/api/promqlbridge.go (or wherever the API
 // constructs the evaluator). It does not introduce a new public package.

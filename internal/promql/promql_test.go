@@ -1,6 +1,7 @@
 package promql
 
 import (
+	"math"
 	"reflect"
 	"testing"
 
@@ -189,18 +190,18 @@ func TestEval_AvgOverTime(t *testing.T) {
 func TestEval_SumByGroup(t *testing.T) {
 	rows := []Series{
 		{
-			Metric: "req",
-			Labels: map[string]string{"status": "200"},
+			Metric:  "req",
+			Labels:  map[string]string{"status": "200"},
 			Samples: []storage.Sample{{Timestamp: 0, Value: 10}, {Timestamp: 60_000, Value: 20}},
 		},
 		{
-			Metric: "req",
-			Labels: map[string]string{"status": "500"},
+			Metric:  "req",
+			Labels:  map[string]string{"status": "500"},
 			Samples: []storage.Sample{{Timestamp: 0, Value: 1}, {Timestamp: 60_000, Value: 3}},
 		},
 		{
-			Metric: "req",
-			Labels: map[string]string{"status": "200"},
+			Metric:  "req",
+			Labels:  map[string]string{"status": "200"},
 			Samples: []storage.Sample{{Timestamp: 0, Value: 100}, {Timestamp: 60_000, Value: 200}},
 		},
 	}
@@ -246,4 +247,133 @@ func absDelta(a, b float64) float64 {
 		return a - b
 	}
 	return b - a
+}
+
+func TestParse_BinaryPrecedenceAndAssociativity(t *testing.T) {
+	cases := []struct {
+		in   string
+		want float64
+	}{
+		{`1 + 2 * 3`, 7},
+		{`2 * 3 + 1`, 7},
+		{`(1 + 2) * 3`, 9},
+		{`10 - 3 - 2`, 5},   // left associative, not 10-(3-2)=9
+		{`100 / 10 / 2`, 5}, // left associative, not 100/(10/2)=20
+		{`8 / 2 * 4`, 16},   // same precedence, left to right
+		{`-3 + 1`, -2},
+		{`- -3`, 3},
+		{`+4 - 1`, 3},
+		{`1 / 0`, math.Inf(1)},
+	}
+	for _, c := range cases {
+		t.Run(c.in, func(t *testing.T) {
+			expr, err := Parse(c.in)
+			if err != nil {
+				t.Fatalf("parse %q: %v", c.in, err)
+			}
+			if !IsScalar(expr) {
+				t.Fatalf("%q should be a scalar expression", c.in)
+			}
+			res, err := EvalInstant(&fakeEngine{}, expr, 0)
+			if err != nil {
+				t.Fatalf("eval %q: %v", c.in, err)
+			}
+			if len(res.Vector) != 1 {
+				t.Fatalf("%q: want 1 sample, got %d", c.in, len(res.Vector))
+			}
+			if got := res.Vector[0].Value; got != c.want {
+				t.Fatalf("%q = %v, want %v", c.in, got, c.want)
+			}
+		})
+	}
+}
+
+func TestParse_RejectsTwoGroupingClauses(t *testing.T) {
+	if _, err := Parse(`sum by (job) (up) without (instance)`); err == nil {
+		t.Fatal("expected error when both by and without are given")
+	}
+}
+
+// binEngine serves two metrics that share one label set and differ on another,
+// so one-to-one matching has exactly one pair and one orphan on each side.
+func binEngine() *fakeEngine {
+	return &fakeEngine{rows: []Series{
+		{Metric: "a", Labels: map[string]string{"k": "shared"}, Samples: []storage.Sample{{Timestamp: 0, Value: 10}}},
+		{Metric: "a", Labels: map[string]string{"k": "only_a"}, Samples: []storage.Sample{{Timestamp: 0, Value: 1}}},
+		{Metric: "b", Labels: map[string]string{"k": "shared"}, Samples: []storage.Sample{{Timestamp: 0, Value: 4}}},
+		{Metric: "b", Labels: map[string]string{"k": "only_b"}, Samples: []storage.Sample{{Timestamp: 0, Value: 9}}},
+	}}
+}
+
+func TestEval_VectorMatchingDropsUnmatchedSeries(t *testing.T) {
+	expr, err := Parse(`a - b`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := EvalInstant(binEngine(), expr, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Vector) != 1 {
+		t.Fatalf("want 1 matched series, got %d", len(res.Vector))
+	}
+	s := res.Vector[0]
+	if s.Value != 6 {
+		t.Fatalf("value = %v, want 6", s.Value)
+	}
+	if s.Labels["k"] != "shared" {
+		t.Fatalf("labels = %v, want k=shared", s.Labels)
+	}
+	// An operator result is no longer the thing the metric measured, so the
+	// metric name is dropped, as Prometheus does.
+	if s.Metric != "" {
+		t.Fatalf("metric name = %q, want it dropped", s.Metric)
+	}
+}
+
+func TestEval_VectorScalarKeepsOperandOrder(t *testing.T) {
+	// Subtraction is not commutative; `100 - a` must not evaluate as `a - 100`.
+	expr, err := Parse(`100 - a{k="shared"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &fakeEngine{rows: []Series{
+		{Metric: "a", Labels: map[string]string{"k": "shared"}, Samples: []storage.Sample{{Timestamp: 0, Value: 10}}},
+	}}
+	res, err := EvalInstant(eng, expr, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Vector) != 1 || res.Vector[0].Value != 90 {
+		t.Fatalf("got %+v, want a single sample of 90", res.Vector)
+	}
+}
+
+func TestEval_AggregateWithout(t *testing.T) {
+	eng := &fakeEngine{rows: []Series{
+		{Metric: "m", Labels: map[string]string{"job": "api", "inst": "1"}, Samples: []storage.Sample{{Timestamp: 0, Value: 3}}},
+		{Metric: "m", Labels: map[string]string{"job": "api", "inst": "2"}, Samples: []storage.Sample{{Timestamp: 0, Value: 4}}},
+		{Metric: "m", Labels: map[string]string{"job": "web", "inst": "1"}, Samples: []storage.Sample{{Timestamp: 0, Value: 5}}},
+	}}
+	expr, err := Parse(`sum without (inst) (m)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := EvalInstant(eng, expr, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Vector) != 2 {
+		t.Fatalf("want 2 groups (one per job), got %d", len(res.Vector))
+	}
+	byJob := map[string]float64{}
+	for _, s := range res.Vector {
+		if _, leaked := s.Labels["inst"]; leaked {
+			t.Fatalf("without(inst) leaked the inst label: %v", s.Labels)
+		}
+		byJob[s.Labels["job"]] = s.Value
+	}
+	if byJob["api"] != 7 || byJob["web"] != 5 {
+		t.Fatalf("groups = %v, want api=7 web=5", byJob)
+	}
 }

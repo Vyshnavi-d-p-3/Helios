@@ -120,8 +120,111 @@ func evalAt(eng Engine, expr Expr, ts int64) ([]VectorSample, error) {
 
 	case *AggregateExpr:
 		return evalAggregate(eng, e, ts)
+
+	case *BinaryExpr:
+		return evalBinary(eng, e, ts)
 	}
 	return nil, fmt.Errorf("evaluator: unsupported expression %T", expr)
+}
+
+// evalBinary applies an arithmetic operator. There are three shapes, matching
+// Prometheus:
+//
+//   - scalar op scalar  -> scalar
+//   - vector op scalar  -> vector, operator applied per sample (order kept, so
+//     `2 / x` is not `x / 2`)
+//   - vector op vector  -> one-to-one match on the full label set; series with
+//     no counterpart on the other side drop out
+//
+// Any result that came from an operator loses its metric name, because the
+// value is no longer the thing that metric measured.
+func evalBinary(eng Engine, be *BinaryExpr, ts int64) ([]VectorSample, error) {
+	lScalar, rScalar := IsScalar(be.LHS), IsScalar(be.RHS)
+
+	lhs, err := evalAt(eng, be.LHS, ts)
+	if err != nil {
+		return nil, err
+	}
+	rhs, err := evalAt(eng, be.RHS, ts)
+	if err != nil {
+		return nil, err
+	}
+
+	switch {
+	case lScalar && rScalar:
+		if len(lhs) == 0 || len(rhs) == 0 {
+			return nil, nil
+		}
+		return []VectorSample{{
+			Timestamp: ts,
+			Value:     be.Op.Apply(lhs[0].Value, rhs[0].Value),
+		}}, nil
+
+	case rScalar:
+		if len(rhs) == 0 {
+			return nil, nil
+		}
+		s := rhs[0].Value
+		out := make([]VectorSample, 0, len(lhs))
+		for _, v := range lhs {
+			out = append(out, VectorSample{
+				Labels:    copyLabels(v.Labels),
+				Timestamp: ts,
+				Value:     be.Op.Apply(v.Value, s),
+			})
+		}
+		return out, nil
+
+	case lScalar:
+		if len(lhs) == 0 {
+			return nil, nil
+		}
+		s := lhs[0].Value
+		out := make([]VectorSample, 0, len(rhs))
+		for _, v := range rhs {
+			out = append(out, VectorSample{
+				Labels:    copyLabels(v.Labels),
+				Timestamp: ts,
+				Value:     be.Op.Apply(s, v.Value),
+			})
+		}
+		return out, nil
+	}
+
+	// vector op vector: one-to-one on identical label sets.
+	right := make(map[string]float64, len(rhs))
+	dupe := make(map[string]bool, len(rhs))
+	for _, v := range rhs {
+		k := serieskey("", v.Labels)
+		if _, ok := right[k]; ok {
+			dupe[k] = true
+			continue
+		}
+		right[k] = v.Value
+	}
+
+	out := make([]VectorSample, 0, len(lhs))
+	seen := make(map[string]bool, len(lhs))
+	for _, v := range lhs {
+		k := serieskey("", v.Labels)
+		if dupe[k] {
+			return nil, fmt.Errorf("binary operator %s: multiple right-hand series match label set %s", be.Op, k)
+		}
+		if seen[k] {
+			return nil, fmt.Errorf("binary operator %s: multiple left-hand series match label set %s", be.Op, k)
+		}
+		seen[k] = true
+		rv, ok := right[k]
+		if !ok {
+			continue // no counterpart; Prometheus drops the series
+		}
+		out = append(out, VectorSample{
+			Labels:    copyLabels(v.Labels),
+			Timestamp: ts,
+			Value:     be.Op.Apply(v.Value, rv),
+		})
+	}
+	return out, nil
 }
 
 // selectInstant fetches the most recent sample within a 5-minute staleness
@@ -337,7 +440,7 @@ func evalAggregate(eng Engine, agg *AggregateExpr, ts int64) ([]VectorSample, er
 	groupOrder := []string{}
 
 	for _, s := range inner {
-		gl := groupingLabels(s.Labels, agg.By)
+		gl := groupingLabels(s.Labels, agg)
 		gk := serieskey("", gl)
 		g, ok := groups[gk]
 		if !ok {
@@ -396,14 +499,33 @@ type aggGroup struct {
 	values []float64
 }
 
-// groupingLabels returns just the labels named in `by`, or an empty map if
-// `by` is empty (which means: aggregate everything into one group).
-func groupingLabels(in map[string]string, by []string) map[string]string {
-	if len(by) == 0 {
+// groupingLabels reduces a series' labels to its aggregation group key.
+//
+//   - `without (a, b)` keeps every label except those named. The metric name
+//     is already dropped by the caller, which matches Prometheus dropping
+//     __name__ under without.
+//   - `by (a, b)` keeps only the labels named.
+//   - no clause at all collapses everything into one group.
+func groupingLabels(in map[string]string, agg *AggregateExpr) map[string]string {
+	if agg.HasWithout {
+		drop := make(map[string]struct{}, len(agg.Without))
+		for _, name := range agg.Without {
+			drop[name] = struct{}{}
+		}
+		out := make(map[string]string, len(in))
+		for k, v := range in {
+			if _, skip := drop[k]; skip {
+				continue
+			}
+			out[k] = v
+		}
+		return out
+	}
+	if len(agg.By) == 0 {
 		return map[string]string{}
 	}
-	out := make(map[string]string, len(by))
-	for _, name := range by {
+	out := make(map[string]string, len(agg.By))
+	for _, name := range agg.By {
 		if v, ok := in[name]; ok {
 			out[name] = v
 		}
