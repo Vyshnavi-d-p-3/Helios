@@ -8,7 +8,12 @@ import (
 	"log"
 	"net"
 	"net/http"
-	_ "net/http/pprof" // register default pprof on http.DefaultServeMux; see withPprof
+	// G108 flags this import because it registers pprof on
+	// http.DefaultServeMux. Helios never serves DefaultServeMux: the server is
+	// built on its own mux, and the only path to these handlers is withPprof,
+	// which is wrapped around that mux solely when -pprof is set (default
+	// false). The import is therefore inert unless an operator opts in.
+	_ "net/http/pprof" //nolint:gosec // G108: gated behind -pprof; see withPprof
 	"os"
 	"os/signal"
 	"strings"
