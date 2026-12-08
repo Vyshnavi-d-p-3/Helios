@@ -25,22 +25,22 @@ type Config struct {
 	NodeID string
 
 	HTTPAddr string
-	GRPCAddr string
 	RaftAddr string
 
-	Peers      []string
-	ShardCount int
-	Bootstrap  bool
+	Peers     []string
+	Bootstrap bool
 
 	DataDir string
 	// RaftDataDir is the directory for Raft log/snap stores. Empty means <data-dir>/raft.
 	RaftDataDir     string
 	MemtableMaxSize int64
-	WALSyncMode     string
-	WALSyncInterval time.Duration
 
+	// L0CompactionThreshold: when the number of on-disk SSTables reaches this, the
+	// server merges them in the background (CompactL0). 0 disables background
+	// compaction; POST /api/v1/compact always works.
 	L0CompactionThreshold int
-	MaxLevels             int
+	// L0CompactionCheckInterval is how often the server checks the SSTable count.
+	L0CompactionCheckInterval time.Duration
 
 	// Retention: drop SSTables whose MaxTime is older than this.
 	// 0 disables retention (all data kept indefinitely).
@@ -73,39 +73,32 @@ type Config struct {
 	AnomalyStaleAfter    time.Duration
 	BlockCacheMaxSamples int
 	MaxFrozenMemtables   int
-
-	LogLevel string
 }
 
 // DefaultConfig returns production-ready defaults.
 func DefaultConfig() Config {
 	return Config{
-		NodeID:                  "helios-1",
-		HTTPAddr:                ":8080",
-		GRPCAddr:                ":9090",
-		RaftAddr:                ":7000",
-		ShardCount:              1, // single-shard by default; explicit opt-in to multi-shard
-		Bootstrap:               false,
-		DataDir:                 "./data",
-		MemtableMaxSize:         64 * 1024 * 1024,
-		WALSyncMode:             "batch",
-		WALSyncInterval:         10 * time.Millisecond,
-		L0CompactionThreshold:   4,
-		MaxLevels:               4,
-		RetentionPeriod:         30 * 24 * time.Hour, // 30 days
-		RetentionGCTickInterval: 1 * time.Hour,
-		MaxSeriesPerMetric:      100_000,
-		Pprof:                   false,
-		MaxQueryWindow:          90 * 24 * time.Hour,
-		AnomalyEnabled:          false,
-		AnomalyAlpha:            0.3,
-		AnomalyThreshold:        3.0,
-		AnomalyWarmup:           10,
-		AnomalyMaxSeries:        1_000_000,
-		AnomalyStaleAfter:       6 * time.Hour,
-		BlockCacheMaxSamples:    1_000_000,
-		MaxFrozenMemtables:      4,
-		LogLevel:                "info",
+		NodeID:                    "helios-1",
+		HTTPAddr:                  ":8080",
+		RaftAddr:                  ":7000",
+		Bootstrap:                 false,
+		DataDir:                   "./data",
+		MemtableMaxSize:           64 * 1024 * 1024,
+		L0CompactionThreshold:     4,
+		L0CompactionCheckInterval: 1 * time.Minute,
+		RetentionPeriod:           30 * 24 * time.Hour, // 30 days
+		RetentionGCTickInterval:   1 * time.Hour,
+		MaxSeriesPerMetric:        100_000,
+		Pprof:                     false,
+		MaxQueryWindow:            90 * 24 * time.Hour,
+		AnomalyEnabled:            false,
+		AnomalyAlpha:              0.3,
+		AnomalyThreshold:          3.0,
+		AnomalyWarmup:             10,
+		AnomalyMaxSeries:          1_000_000,
+		AnomalyStaleAfter:         6 * time.Hour,
+		BlockCacheMaxSamples:      1_000_000,
+		MaxFrozenMemtables:        4,
 	}
 }
 
@@ -130,17 +123,13 @@ func ParseArgs(fs *flag.FlagSet, args []string) (Config, error) {
 	var peersStr string
 	fs.StringVar(&cfg.NodeID, "node-id", cfg.NodeID, "Unique node identifier")
 	fs.StringVar(&cfg.HTTPAddr, "http-addr", cfg.HTTPAddr, "HTTP API listen address")
-	fs.StringVar(&cfg.GRPCAddr, "grpc-addr", cfg.GRPCAddr, "gRPC listen address")
 	fs.StringVar(&cfg.RaftAddr, "raft-addr", cfg.RaftAddr, "Raft transport listen address")
-	fs.IntVar(&cfg.ShardCount, "shard-count", cfg.ShardCount, "Number of shards (1 = single-shard, replicated)")
 	fs.BoolVar(&cfg.Bootstrap, "bootstrap", cfg.Bootstrap, "Bootstrap a new Raft cluster")
 	fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "Data directory")
 	fs.StringVar(&cfg.RaftDataDir, "raft-data-dir", cfg.RaftDataDir, "Raft log/store directory; empty uses <data-dir>/raft")
 	fs.Int64Var(&cfg.MemtableMaxSize, "memtable-max-size", cfg.MemtableMaxSize, "Max memtable size in bytes")
-	fs.StringVar(&cfg.WALSyncMode, "wal-sync-mode", cfg.WALSyncMode, "WAL sync mode: immediate|batch")
-	fs.DurationVar(&cfg.WALSyncInterval, "wal-sync-interval", cfg.WALSyncInterval, "Batch sync interval")
-	fs.IntVar(&cfg.L0CompactionThreshold, "l0-compaction-threshold", cfg.L0CompactionThreshold, "L0 SSTable count trigger")
-	fs.IntVar(&cfg.MaxLevels, "max-levels", cfg.MaxLevels, "Maximum SSTable levels")
+	fs.IntVar(&cfg.L0CompactionThreshold, "l0-compaction-threshold", cfg.L0CompactionThreshold, "Merge on-disk SSTables in the background once this many exist; 0 = manual only")
+	fs.DurationVar(&cfg.L0CompactionCheckInterval, "l0-compaction-check-interval", cfg.L0CompactionCheckInterval, "How often to check the SSTable count for background compaction")
 	fs.DurationVar(&cfg.RetentionPeriod, "retention-period", cfg.RetentionPeriod, "Drop data older than this; 0 = unlimited")
 	fs.DurationVar(&cfg.RetentionGCTickInterval, "retention-gc-interval", cfg.RetentionGCTickInterval, "Background SST retention GC period; 0 = off")
 	fs.IntVar(&cfg.MaxSeriesPerMetric, "max-series-per-metric", cfg.MaxSeriesPerMetric, "Per-metric cardinality cap")
@@ -154,7 +143,6 @@ func ParseArgs(fs *flag.FlagSet, args []string) (Config, error) {
 	fs.DurationVar(&cfg.AnomalyStaleAfter, "anomaly-stale-after", cfg.AnomalyStaleAfter, "Evict anomaly detector state after inactivity")
 	fs.IntVar(&cfg.BlockCacheMaxSamples, "block-cache-max-samples", cfg.BlockCacheMaxSamples, "Max decoded samples to keep in block cache")
 	fs.IntVar(&cfg.MaxFrozenMemtables, "max-frozen-memtables", cfg.MaxFrozenMemtables, "Maximum queued frozen memtables before write backpressure")
-	fs.StringVar(&cfg.LogLevel, "log-level", cfg.LogLevel, "Log level: debug|info|warn|error")
 	fs.StringVar(&peersStr, "peers", strings.Join(cfg.Peers, ","), "Comma-separated Raft peers")
 
 	if err := fs.Parse(args); err != nil {
@@ -185,11 +173,9 @@ func (c *Config) applyEnv() {
 
 	getEnv("HELIOS_NODE_ID", func(v string) { c.NodeID = v })
 	getEnv("HELIOS_HTTP_ADDR", func(v string) { c.HTTPAddr = v })
-	getEnv("HELIOS_GRPC_ADDR", func(v string) { c.GRPCAddr = v })
 	getEnv("HELIOS_RAFT_ADDR", func(v string) { c.RaftAddr = v })
 	getEnv("HELIOS_DATA_DIR", func(v string) { c.DataDir = v })
 	getEnv("HELIOS_RAFT_DIR", func(v string) { c.RaftDataDir = v })
-	getEnv("HELIOS_LOG_LEVEL", func(v string) { c.LogLevel = v })
 	getEnv("HELIOS_PEERS", func(v string) { c.Peers = splitCSV(v) })
 	if v, ok := os.LookupEnv("HELIOS_PPROF"); ok {
 		v = strings.ToLower(strings.TrimSpace(v))
@@ -272,14 +258,14 @@ func (c Config) Validate() error {
 	if c.DataDir == "" {
 		return fmt.Errorf("data-dir is required")
 	}
-	if c.ShardCount < 1 {
-		return fmt.Errorf("shard-count must be >= 1, got %d", c.ShardCount)
-	}
 	if c.MemtableMaxSize < 1<<20 {
 		return fmt.Errorf("memtable-max-size must be >= 1MiB, got %d", c.MemtableMaxSize)
 	}
-	if c.WALSyncMode != "immediate" && c.WALSyncMode != "batch" {
-		return fmt.Errorf("wal-sync-mode must be 'immediate' or 'batch', got %q", c.WALSyncMode)
+	if c.L0CompactionThreshold < 0 {
+		return fmt.Errorf("l0-compaction-threshold must be >= 0, got %d", c.L0CompactionThreshold)
+	}
+	if c.L0CompactionThreshold > 0 && c.L0CompactionCheckInterval <= 0 {
+		return fmt.Errorf("l0-compaction-check-interval must be > 0 when background compaction is on")
 	}
 	if c.MaxQueryWindow < 0 {
 		return fmt.Errorf("max-query-window must be >= 0, got %v", c.MaxQueryWindow)

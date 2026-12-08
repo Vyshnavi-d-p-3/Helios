@@ -5,8 +5,8 @@
 //   - Range vector selectors:               foo{...}[5m]
 //   - Aggregations:                         sum, count, avg, min, max [by (labels)]
 //   - Range-vector functions:               rate, irate, increase, avg_over_time,
-//                                           sum_over_time, count_over_time,
-//                                           min_over_time, max_over_time
+//     sum_over_time, count_over_time,
+//     min_over_time, max_over_time
 //   - Numeric literals
 //
 // Not supported in v1 (intentionally):
@@ -83,12 +83,26 @@ func (*FunctionCall) exprNode() {}
 
 // AggregateExpr aggregates over an inner expression with optional grouping.
 type AggregateExpr struct {
-	Op    string   // "sum", "count", "avg", "min", "max"
-	Inner Expr
-	By    []string // empty means aggregate everything into one series
+	Op      string // "sum", "count", "avg", "min", "max"
+	Inner   Expr
+	By      []string // keep only these labels; empty (with Without false) = one global group
+	Without []string // drop these labels and group by the rest; mutually exclusive with By
 }
 
 func (*AggregateExpr) exprNode() {}
+
+// BinaryExpr is scalar/vector or vector/vector arithmetic (+ - * /).
+//
+// Vector/vector follows Prometheus one-to-one matching: samples pair up when
+// their full label sets (metric name excluded) are identical; unmatched
+// samples are dropped and the result carries no metric name.
+type BinaryExpr struct {
+	Op  string // "+", "-", "*", "/"
+	LHS Expr
+	RHS Expr
+}
+
+func (*BinaryExpr) exprNode() {}
 
 // NumberLiteral is a numeric scalar.
 type NumberLiteral struct {

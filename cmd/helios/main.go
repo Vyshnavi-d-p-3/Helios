@@ -53,6 +53,31 @@ func runRetentionInitialDelay(ctx context.Context, eng *engine.Engine) {
 	}
 }
 
+// runCompactionBackground merges on-disk SSTables whenever their count reaches the
+// configured threshold. Compaction holds the engine lock while it rewrites files, so it
+// runs on a timer rather than inside the flush path.
+func runCompactionBackground(ctx context.Context, eng *engine.Engine, cfg config.Config) {
+	t := time.NewTicker(cfg.L0CompactionCheckInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			n := eng.SSTCount()
+			if n < cfg.L0CompactionThreshold {
+				continue
+			}
+			start := time.Now()
+			if err := eng.CompactL0(); err != nil {
+				log.Printf("compaction: %v", err)
+				continue
+			}
+			log.Printf("compaction: merged %d sstable(s) into 1 in %s", n, time.Since(start).Round(time.Millisecond))
+		}
+	}
+}
+
 // runRetentionBackground calls EnforceRetention on a timer until ctx is done.
 func runRetentionBackground(ctx context.Context, eng *engine.Engine, cfg config.Config) {
 	t := time.NewTicker(cfg.RetentionGCTickInterval)
@@ -143,6 +168,9 @@ func main() {
 	if cfg.RetentionPeriod > 0 && cfg.RetentionGCTickInterval > 0 {
 		go runRetentionBackground(runCtx, eng, cfg)
 	}
+	if cfg.L0CompactionThreshold > 0 {
+		go runCompactionBackground(runCtx, eng, cfg)
+	}
 	// One shot shortly after start so we do not wait a full tick before the first GC.
 	if cfg.RetentionPeriod > 0 {
 		go runRetentionInitialDelay(runCtx, eng)
@@ -197,6 +225,9 @@ func main() {
 		Version, cfg.NodeID, eng.MemLen(), eng.NextWALSeq())
 	if cfg.RetentionPeriod > 0 && cfg.RetentionGCTickInterval > 0 {
 		log.Printf("retention: background GC every %s (max SST age %s)", cfg.RetentionGCTickInterval, cfg.RetentionPeriod)
+	}
+	if cfg.L0CompactionThreshold > 0 {
+		log.Printf("compaction: background merge at %d sstables, checked every %s", cfg.L0CompactionThreshold, cfg.L0CompactionCheckInterval)
 	}
 	if cfg.MaxQueryWindow > 0 {
 		log.Printf("max query window: %s", cfg.MaxQueryWindow)
