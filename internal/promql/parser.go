@@ -43,9 +43,78 @@ type parser struct {
 	lex *lexer
 }
 
+// binPrec returns the binding power of a binary operator token, or 0 if the
+// token is not one. Higher binds tighter: `*` and `/` before `+` and `-`.
+func binPrec(k tokenKind) (BinOp, int) {
+	switch k {
+	case tkStar:
+		return BinMul, 2
+	case tkSlash:
+		return BinDiv, 2
+	case tkPlus:
+		return BinAdd, 1
+	case tkMinus:
+		return BinSub, 1
+	}
+	return 0, 0
+}
+
 // parseExpr is the top of the grammar:
-//   expr = funcOrAgg | vectorSelector | number
+//
+//	expr    = binary
+//	binary  = unary (binop unary)*          -- left associative, by precedence
+//	unary   = ("-" | "+")? primary
+//	primary = "(" expr ")" | funcOrAgg | vectorSelector | number
 func (p *parser) parseExpr() (Expr, error) {
+	return p.parseBinary(1)
+}
+
+// parseBinary is precedence climbing. All operators in this subset are left
+// associative, so the recursive call uses prec+1.
+func (p *parser) parseBinary(minPrec int) (Expr, error) {
+	lhs, err := p.parseUnary()
+	if err != nil {
+		return nil, err
+	}
+	for {
+		t := p.lex.peekTok()
+		op, prec := binPrec(t.kind)
+		if prec == 0 || prec < minPrec {
+			return lhs, nil
+		}
+		p.lex.next()
+		rhs, err := p.parseBinary(prec + 1)
+		if err != nil {
+			return nil, err
+		}
+		lhs = &BinaryExpr{Op: op, LHS: lhs, RHS: rhs}
+	}
+}
+
+func (p *parser) parseUnary() (Expr, error) {
+	t := p.lex.peekTok()
+	switch t.kind {
+	case tkPlus:
+		p.lex.next()
+		return p.parseUnary()
+	case tkMinus:
+		p.lex.next()
+		inner, err := p.parseUnary()
+		if err != nil {
+			return nil, err
+		}
+		// Fold the sign into a literal when we can; otherwise negate by
+		// multiplying, which works for vectors too.
+		if num, ok := inner.(*NumberLiteral); ok {
+			num.Value = -num.Value
+			return num, nil
+		}
+		return &BinaryExpr{Op: BinMul, LHS: &NumberLiteral{Value: -1}, RHS: inner}, nil
+	}
+	return p.parsePrimary()
+}
+
+func (p *parser) parsePrimary() (Expr, error) {
 	t := p.lex.peekTok()
 
 	switch t.kind {
@@ -57,19 +126,16 @@ func (p *parser) parseExpr() (Expr, error) {
 		}
 		return &NumberLiteral{Value: v}, nil
 
-	case tkMinus:
-		// Unary minus; only meaningful for numbers in this subset.
+	case tkLParen:
 		p.lex.next()
 		inner, err := p.parseExpr()
 		if err != nil {
 			return nil, err
 		}
-		num, ok := inner.(*NumberLiteral)
-		if !ok {
-			return nil, &ParseError{Msg: "unary minus only supported on numbers", Pos: t.pos}
+		if err := p.expect(tkRParen, ")"); err != nil {
+			return nil, err
 		}
-		num.Value = -num.Value
-		return num, nil
+		return inner, nil
 
 	case tkIdent:
 		// Could be: aggregation, function, or metric name.
@@ -93,16 +159,16 @@ func (p *parser) parseExpr() (Expr, error) {
 
 func (p *parser) parseAggregation(op string) (Expr, error) {
 	p.lex.next() // consume the agg name
-	// Optional `by (l1, l2)` BEFORE the args, e.g., `sum by (status) (rate(...))`.
-	var by []string
-	if t := p.lex.peekTok(); t.kind == tkBy {
-		p.lex.next()
-		labels, err := p.parseLabelList()
-		if err != nil {
-			return nil, err
-		}
-		by = labels
+
+	agg := &AggregateExpr{Op: op}
+	seen := false
+
+	// Optional grouping clause BEFORE the args: `sum by (status) (rate(...))`
+	// or `sum without (instance) (rate(...))`.
+	if _, err := p.parseGrouping(agg, &seen); err != nil {
+		return nil, err
 	}
+
 	if err := p.expect(tkLParen, "("); err != nil {
 		return nil, err
 	}
@@ -113,19 +179,42 @@ func (p *parser) parseAggregation(op string) (Expr, error) {
 	if err := p.expect(tkRParen, ")"); err != nil {
 		return nil, err
 	}
-	// Optional `by (l1, l2)` AFTER the args, e.g., `sum(rate(...)) by (status)`.
-	if t := p.lex.peekTok(); t.kind == tkBy {
-		p.lex.next()
-		labels, err := p.parseLabelList()
-		if err != nil {
-			return nil, err
+	agg.Inner = inner
+
+	// Optional grouping clause AFTER the args: `sum(rate(...)) by (status)`.
+	if _, err := p.parseGrouping(agg, &seen); err != nil {
+		return nil, err
+	}
+	return agg, nil
+}
+
+// parseGrouping reads an optional `by (...)` or `without (...)` clause into
+// agg. Prometheus allows the clause on either side of the argument list but
+// not on both, so a second clause is rejected rather than silently winning.
+func (p *parser) parseGrouping(agg *AggregateExpr, seen *bool) (bool, error) {
+	t := p.lex.peekTok()
+	if t.kind != tkBy && t.kind != tkWithout {
+		return false, nil
+	}
+	if *seen {
+		return false, &ParseError{
+			Msg: "aggregation takes only one by or without clause",
+			Pos: t.pos,
 		}
-		by = labels
 	}
-	if t := p.lex.peekTok(); t.kind == tkWithout {
-		return nil, &ParseError{Msg: "without is not supported in this subset; use by", Pos: t.pos}
+	p.lex.next()
+	labels, err := p.parseLabelList()
+	if err != nil {
+		return false, err
 	}
-	return &AggregateExpr{Op: op, Inner: inner, By: by}, nil
+	if t.kind == tkWithout {
+		agg.HasWithout = true
+		agg.Without = labels
+	} else {
+		agg.By = labels
+	}
+	*seen = true
+	return true, nil
 }
 
 func (p *parser) parseFunction(name string) (Expr, error) {

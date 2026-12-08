@@ -27,6 +27,17 @@ linters-settings:
       # G404: math/rand — we use it intentionally for non-cryptographic
       # things like jitter.
       - G404
+      # G115: integer overflow on conversion. Every hit is in the on-disk
+      # codecs (WAL records, SSTable v2 sections, Gorilla bitstream), where
+      # the conversion narrows a length or a bit count into the width of a
+      # serialization field. These are either guarded by an explicit check
+      # immediately above the conversion (`if len(kb) > 0xffff { return ... }`)
+      # or bounded by construction (leading/trailing zero counts are 0..64).
+      # G115 is not path-sensitive, so it cannot see either guard. Excluded
+      # repo-wide rather than scattering fifty #nosec comments through the
+      # hot paths; genuinely unguarded conversions get a real bounds check
+      # instead, as in sstable.WriteFromMemtable.
+      - G115
 
   revive:
     rules:

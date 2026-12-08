@@ -25,7 +25,6 @@ type Config struct {
 	NodeID string
 
 	HTTPAddr string
-	GRPCAddr string
 	RaftAddr string
 
 	Peers      []string
@@ -36,11 +35,20 @@ type Config struct {
 	// RaftDataDir is the directory for Raft log/snap stores. Empty means <data-dir>/raft.
 	RaftDataDir     string
 	MemtableMaxSize int64
-	WALSyncMode     string
-	WALSyncInterval time.Duration
+	// WALSyncMode is "immediate" (one fsync per append) or "group" (group
+	// commit: one fsync can cover every append buffered while the previous
+	// one was in flight). Both return only once the record is durable.
+	// "batch" is accepted as a historical alias for "group".
+	WALSyncMode string
 
+	// L0CompactionThreshold is the number of on-disk SSTables that triggers a
+	// background compaction. 0 disables automatic compaction, leaving only
+	// POST /api/v1/compact.
 	L0CompactionThreshold int
-	MaxLevels             int
+
+	// CompactionCheckInterval is how often the SSTable count is checked
+	// against L0CompactionThreshold. 0 disables automatic compaction.
+	CompactionCheckInterval time.Duration
 
 	// Retention: drop SSTables whose MaxTime is older than this.
 	// 0 disables retention (all data kept indefinitely).
@@ -56,6 +64,21 @@ type Config struct {
 	// (NOT recommended in production — this is the single most common
 	// cause of TSDB OOMs).
 	MaxSeriesPerMetric int
+
+	// AuthToken is the bearer token required on routes covered by AuthScope.
+	// Empty disables authentication entirely.
+	AuthToken string
+
+	// AuthScope is "none", "write" (ingest and admin routes) or "all"
+	// (everything except liveness and readiness probes).
+	AuthScope string
+
+	// TLSCertFile and TLSKeyFile enable HTTPS when both are set.
+	TLSCertFile string
+	TLSKeyFile  string
+
+	// MaxRequestBytes caps any request body. 0 disables the cap.
+	MaxRequestBytes int64
 
 	// Pprof exposes /debug/pprof on the same HTTP port as the API. Default off;
 	// enable only on trusted networks or via a local reverse proxy.
@@ -82,19 +105,19 @@ func DefaultConfig() Config {
 	return Config{
 		NodeID:                  "helios-1",
 		HTTPAddr:                ":8080",
-		GRPCAddr:                ":9090",
 		RaftAddr:                ":7000",
 		ShardCount:              1, // single-shard by default; explicit opt-in to multi-shard
 		Bootstrap:               false,
 		DataDir:                 "./data",
 		MemtableMaxSize:         64 * 1024 * 1024,
-		WALSyncMode:             "batch",
-		WALSyncInterval:         10 * time.Millisecond,
+		WALSyncMode:             "group",
 		L0CompactionThreshold:   4,
-		MaxLevels:               4,
+		CompactionCheckInterval: 30 * time.Second,
 		RetentionPeriod:         30 * 24 * time.Hour, // 30 days
 		RetentionGCTickInterval: 1 * time.Hour,
 		MaxSeriesPerMetric:      100_000,
+		AuthScope:               "none",
+		MaxRequestBytes:         8 << 20,
 		Pprof:                   false,
 		MaxQueryWindow:          90 * 24 * time.Hour,
 		AnomalyEnabled:          false,
@@ -130,20 +153,23 @@ func ParseArgs(fs *flag.FlagSet, args []string) (Config, error) {
 	var peersStr string
 	fs.StringVar(&cfg.NodeID, "node-id", cfg.NodeID, "Unique node identifier")
 	fs.StringVar(&cfg.HTTPAddr, "http-addr", cfg.HTTPAddr, "HTTP API listen address")
-	fs.StringVar(&cfg.GRPCAddr, "grpc-addr", cfg.GRPCAddr, "gRPC listen address")
 	fs.StringVar(&cfg.RaftAddr, "raft-addr", cfg.RaftAddr, "Raft transport listen address")
 	fs.IntVar(&cfg.ShardCount, "shard-count", cfg.ShardCount, "Number of shards (1 = single-shard, replicated)")
 	fs.BoolVar(&cfg.Bootstrap, "bootstrap", cfg.Bootstrap, "Bootstrap a new Raft cluster")
 	fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "Data directory")
 	fs.StringVar(&cfg.RaftDataDir, "raft-data-dir", cfg.RaftDataDir, "Raft log/store directory; empty uses <data-dir>/raft")
 	fs.Int64Var(&cfg.MemtableMaxSize, "memtable-max-size", cfg.MemtableMaxSize, "Max memtable size in bytes")
-	fs.StringVar(&cfg.WALSyncMode, "wal-sync-mode", cfg.WALSyncMode, "WAL sync mode: immediate|batch")
-	fs.DurationVar(&cfg.WALSyncInterval, "wal-sync-interval", cfg.WALSyncInterval, "Batch sync interval")
-	fs.IntVar(&cfg.L0CompactionThreshold, "l0-compaction-threshold", cfg.L0CompactionThreshold, "L0 SSTable count trigger")
-	fs.IntVar(&cfg.MaxLevels, "max-levels", cfg.MaxLevels, "Maximum SSTable levels")
+	fs.StringVar(&cfg.WALSyncMode, "wal-sync-mode", cfg.WALSyncMode, "WAL sync mode: immediate|group")
+	fs.IntVar(&cfg.L0CompactionThreshold, "l0-compaction-threshold", cfg.L0CompactionThreshold, "Compact when the on-disk SSTable count reaches this; 0 = off")
+	fs.DurationVar(&cfg.CompactionCheckInterval, "compaction-check-interval", cfg.CompactionCheckInterval, "How often to check the SSTable count against -l0-compaction-threshold; 0 = off")
 	fs.DurationVar(&cfg.RetentionPeriod, "retention-period", cfg.RetentionPeriod, "Drop data older than this; 0 = unlimited")
 	fs.DurationVar(&cfg.RetentionGCTickInterval, "retention-gc-interval", cfg.RetentionGCTickInterval, "Background SST retention GC period; 0 = off")
 	fs.IntVar(&cfg.MaxSeriesPerMetric, "max-series-per-metric", cfg.MaxSeriesPerMetric, "Per-metric cardinality cap")
+	fs.StringVar(&cfg.AuthToken, "auth-token", cfg.AuthToken, "Bearer token required on protected routes; empty disables auth")
+	fs.StringVar(&cfg.AuthScope, "auth-scope", cfg.AuthScope, "Which routes require the token: none|write|all")
+	fs.StringVar(&cfg.TLSCertFile, "tls-cert", cfg.TLSCertFile, "PEM certificate file; enables HTTPS with -tls-key")
+	fs.StringVar(&cfg.TLSKeyFile, "tls-key", cfg.TLSKeyFile, "PEM private key file; enables HTTPS with -tls-cert")
+	fs.Int64Var(&cfg.MaxRequestBytes, "max-request-bytes", cfg.MaxRequestBytes, "Cap on any request body in bytes; 0 = unlimited")
 	fs.BoolVar(&cfg.Pprof, "pprof", cfg.Pprof, "Expose /debug/pprof (disable on untrusted networks)")
 	fs.DurationVar(&cfg.MaxQueryWindow, "max-query-window", cfg.MaxQueryWindow, "Max time span for /query, /read; 0 = unlimited (risky for public services)")
 	fs.BoolVar(&cfg.AnomalyEnabled, "anomaly-enabled", cfg.AnomalyEnabled, "Enable anomaly detection and SSE stream")
@@ -185,9 +211,12 @@ func (c *Config) applyEnv() {
 
 	getEnv("HELIOS_NODE_ID", func(v string) { c.NodeID = v })
 	getEnv("HELIOS_HTTP_ADDR", func(v string) { c.HTTPAddr = v })
-	getEnv("HELIOS_GRPC_ADDR", func(v string) { c.GRPCAddr = v })
 	getEnv("HELIOS_RAFT_ADDR", func(v string) { c.RaftAddr = v })
 	getEnv("HELIOS_DATA_DIR", func(v string) { c.DataDir = v })
+	getEnv("HELIOS_AUTH_TOKEN", func(v string) { c.AuthToken = v })
+	getEnv("HELIOS_AUTH_SCOPE", func(v string) { c.AuthScope = v })
+	getEnv("HELIOS_TLS_CERT", func(v string) { c.TLSCertFile = v })
+	getEnv("HELIOS_TLS_KEY", func(v string) { c.TLSKeyFile = v })
 	getEnv("HELIOS_RAFT_DIR", func(v string) { c.RaftDataDir = v })
 	getEnv("HELIOS_LOG_LEVEL", func(v string) { c.LogLevel = v })
 	getEnv("HELIOS_PEERS", func(v string) { c.Peers = splitCSV(v) })
@@ -278,8 +307,33 @@ func (c Config) Validate() error {
 	if c.MemtableMaxSize < 1<<20 {
 		return fmt.Errorf("memtable-max-size must be >= 1MiB, got %d", c.MemtableMaxSize)
 	}
-	if c.WALSyncMode != "immediate" && c.WALSyncMode != "batch" {
-		return fmt.Errorf("wal-sync-mode must be 'immediate' or 'batch', got %q", c.WALSyncMode)
+	if c.WALSyncMode != "immediate" && c.WALSyncMode != "group" && c.WALSyncMode != "batch" {
+		return fmt.Errorf("wal-sync-mode must be 'immediate' or 'group', got %q", c.WALSyncMode)
+	}
+	switch c.AuthScope {
+	case "none", "write", "all":
+	default:
+		return fmt.Errorf("auth-scope must be 'none', 'write' or 'all', got %q", c.AuthScope)
+	}
+	// Failing open on a blank token is the mistake this check exists to stop:
+	// a scope was configured, so the operator meant the routes to be closed.
+	if c.AuthScope != "none" && c.AuthToken == "" {
+		return fmt.Errorf("auth-scope %q requires -auth-token (or HELIOS_AUTH_TOKEN)", c.AuthScope)
+	}
+	if c.AuthToken != "" && len(c.AuthToken) < 16 {
+		return fmt.Errorf("auth-token must be at least 16 characters, got %d", len(c.AuthToken))
+	}
+	if (c.TLSCertFile == "") != (c.TLSKeyFile == "") {
+		return fmt.Errorf("-tls-cert and -tls-key must be set together")
+	}
+	if c.MaxRequestBytes < 0 {
+		return fmt.Errorf("max-request-bytes must be >= 0, got %d", c.MaxRequestBytes)
+	}
+	if c.L0CompactionThreshold < 0 {
+		return fmt.Errorf("l0-compaction-threshold must be >= 0, got %d", c.L0CompactionThreshold)
+	}
+	if c.CompactionCheckInterval < 0 {
+		return fmt.Errorf("compaction-check-interval must be >= 0, got %v", c.CompactionCheckInterval)
 	}
 	if c.MaxQueryWindow < 0 {
 		return fmt.Errorf("max-query-window must be >= 0, got %v", c.MaxQueryWindow)

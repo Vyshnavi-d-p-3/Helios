@@ -7,7 +7,9 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -54,6 +56,9 @@ func WriteFromMemtable(path string, m *memtable.Memtable) error {
 	}
 	if err := writeI64(f, maxT); err != nil {
 		return err
+	}
+	if len(groups) > math.MaxUint32 {
+		return fmt.Errorf("sstable: %d series exceeds the uint32 count field", len(groups))
 	}
 	if err := writeU32(f, uint32(len(groups))); err != nil {
 		return err

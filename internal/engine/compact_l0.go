@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/vyshnavi-d-p-3/helios/internal/sstable"
 )
@@ -43,4 +44,49 @@ func (e *Engine) CompactL0() error {
 	e.sst = []*sstable.Table{newT}
 	e.sstID++
 	return nil
+}
+
+// L0CompactionThreshold is the on-disk SSTable count that triggers an
+// automatic compaction (0 = automatic compaction disabled).
+func (e *Engine) L0CompactionThreshold() int {
+	if e == nil {
+		return 0
+	}
+	return e.cfg.L0CompactionThreshold
+}
+
+// CompactionCheckInterval is how often the background compactor checks the
+// SSTable count (0 = disabled).
+func (e *Engine) CompactionCheckInterval() time.Duration {
+	if e == nil {
+		return 0
+	}
+	return e.cfg.CompactionCheckInterval
+}
+
+// MaybeCompactL0 runs CompactL0 only when the on-disk SSTable count has
+// reached L0CompactionThreshold, and reports whether it compacted. This is
+// what the background compactor calls; POST /api/v1/compact still forces a
+// compaction regardless of the threshold.
+//
+// The count is re-read under the lock inside CompactL0, so a racing flush
+// between the check and the merge only means the next tick picks it up.
+func (e *Engine) MaybeCompactL0() (bool, error) {
+	if e == nil {
+		return false, nil
+	}
+	threshold := e.cfg.L0CompactionThreshold
+	if threshold <= 0 {
+		return false, nil
+	}
+	e.mu.Lock()
+	n := len(e.sst)
+	e.mu.Unlock()
+	if n < threshold || n < 2 {
+		return false, nil
+	}
+	if err := e.CompactL0(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
