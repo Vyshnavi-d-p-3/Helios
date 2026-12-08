@@ -25,9 +25,11 @@ const (
 	tkRegex
 	tkNotRegex
 	tkBy
-	tkWithout // accepted but not implemented; produces clearer errors than "unexpected token"
+	tkWithout
 	tkPlus
 	tkMinus
+	tkStar
+	tkSlash
 )
 
 type token struct {
@@ -83,6 +85,10 @@ func kindName(k tokenKind) string {
 		return "+"
 	case tkMinus:
 		return "-"
+	case tkStar:
+		return "*"
+	case tkSlash:
+		return "/"
 	}
 	return "?"
 }
@@ -149,6 +155,12 @@ func (l *lexer) next() token {
 	case '-':
 		l.pos++
 		return token{kind: tkMinus, pos: start}
+	case '*':
+		l.pos++
+		return token{kind: tkStar, pos: start}
+	case '/':
+		l.pos++
+		return token{kind: tkSlash, pos: start}
 	}
 
 	// Two-char operators

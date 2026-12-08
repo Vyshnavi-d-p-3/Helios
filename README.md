@@ -12,10 +12,11 @@ The goal is for every claim in this README to map to concrete code and repeatabl
 
 ## Architecture
 
-- **WAL**: framed binary records with CRC32C checksums; replayed on boot.
+- **WAL**: framed binary records with CRC32C checksums, fsync on every append; replayed on boot.
 - **Memtable**: in-memory write buffer with cardinality controls.
 - **SSTable v2**: Gorilla-compressed points + label postings for query narrowing.
 - **Read path**: query by exact label filters, matcher selectors, and PromQL subset.
+- **Compaction**: `POST /api/v1/compact` merges all on-disk SSTables into one; with `-l0-compaction-threshold N` (default 4) the server does it in the background once N SSTables exist, checked every `-l0-compaction-check-interval` (default 1m).
 - **Retention**: configurable age-based SST cleanup, plus manual retention endpoint.
 - **Anomaly path**: EWMA detector registry + SSE stream for high-zscore events.
 - **Optional clustering**: hashicorp Raft with leader forwarding on `POST /api/v1/write`, SST-backed FSM snapshots, and Bolt-backed Raft logs (enable with `-peers` and/or `-bootstrap`).
@@ -81,13 +82,15 @@ Anomaly detection:
 Implemented subset includes:
 - selectors with label matchers (`=`, `!=`, `=~`, `!~`)
 - range selectors (`metric[5m]`)
-- functions: `rate`, `avg_over_time`, `sum_over_time`, `min_over_time`, `max_over_time`, `count_over_time`
+- functions: `rate`, `irate`, `increase`, `avg_over_time`, `sum_over_time`, `min_over_time`, `max_over_time`, `count_over_time`, `stddev_over_time` (`internal/promql/eval.go`)
 - aggregations with `by(...)` and `without(...)`: `sum`, `avg`, `min`, `max`, `count`
-- scalar/vector and vector/vector arithmetic (`+`, `-`, `*`, `/`)
+- scalar/vector and vector/vector arithmetic (`+`, `-`, `*`, `/`) with `*` `/` binding tighter than `+` `-`, parentheses, unary minus; vector/vector pairs samples one-to-one on identical label sets and drops the metric name (`internal/promql/eval.go: evalBinary`)
+- not supported: `offset`, `bool` comparisons, `on`/`ignoring`/`group_left` matching, `topk`/`quantile`, subqueries
 
 ## What is intentionally out of scope
 
-- Sharded multi-tenant clusters beyond a single Raft group.
+- Sharded multi-tenant clusters beyond a single Raft group (no shard router, no jump-hash routing).
+- gRPC API, log levels, batched WAL sync: flags for these were removed in Dec 2026 because nothing read them.
 - Full PromQL language compliance.
 - Production auth/TLS and tenant isolation.
 
@@ -119,4 +122,5 @@ Environment highlights: `HELIOS_RAFT_ADDR` (advertised host:port for Raft TCP), 
 - `RAFT_BOOTSTRAP_FIX.md` (bootstrap notes; ADR **`docs/adr/0005-raft-replication.md`** is canonical)
 - `docs/BRANCHING.md`
 - `docs/DEMO.md`
+- `docs/distribution/` — blog draft, demo script, LinkedIn / Show HN templates, CV bullets, interview prep
 - `docs/adr/`

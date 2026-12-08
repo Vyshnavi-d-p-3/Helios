@@ -44,8 +44,68 @@ type parser struct {
 }
 
 // parseExpr is the top of the grammar:
-//   expr = funcOrAgg | vectorSelector | number
+//
+//	expr    = term { ("+" | "-") term }
+//	term    = unary { ("*" | "/") unary }
+//	unary   = "-" unary | primary
+//	primary = "(" expr ")" | funcOrAgg | vectorSelector | number
 func (p *parser) parseExpr() (Expr, error) {
+	lhs, err := p.parseTerm()
+	if err != nil {
+		return nil, err
+	}
+	for {
+		t := p.lex.peekTok()
+		if t.kind != tkPlus && t.kind != tkMinus {
+			return lhs, nil
+		}
+		p.lex.next()
+		rhs, err := p.parseTerm()
+		if err != nil {
+			return nil, err
+		}
+		lhs = &BinaryExpr{Op: t.String(), LHS: lhs, RHS: rhs}
+	}
+}
+
+func (p *parser) parseTerm() (Expr, error) {
+	lhs, err := p.parseUnary()
+	if err != nil {
+		return nil, err
+	}
+	for {
+		t := p.lex.peekTok()
+		if t.kind != tkStar && t.kind != tkSlash {
+			return lhs, nil
+		}
+		p.lex.next()
+		rhs, err := p.parseUnary()
+		if err != nil {
+			return nil, err
+		}
+		lhs = &BinaryExpr{Op: t.String(), LHS: lhs, RHS: rhs}
+	}
+}
+
+func (p *parser) parseUnary() (Expr, error) {
+	t := p.lex.peekTok()
+	if t.kind == tkMinus {
+		p.lex.next()
+		inner, err := p.parseUnary()
+		if err != nil {
+			return nil, err
+		}
+		if num, ok := inner.(*NumberLiteral); ok {
+			num.Value = -num.Value
+			return num, nil
+		}
+		// -vector == 0 - vector (Prometheus semantics)
+		return &BinaryExpr{Op: "-", LHS: &NumberLiteral{Value: 0}, RHS: inner}, nil
+	}
+	return p.parsePrimary()
+}
+
+func (p *parser) parsePrimary() (Expr, error) {
 	t := p.lex.peekTok()
 
 	switch t.kind {
@@ -57,19 +117,16 @@ func (p *parser) parseExpr() (Expr, error) {
 		}
 		return &NumberLiteral{Value: v}, nil
 
-	case tkMinus:
-		// Unary minus; only meaningful for numbers in this subset.
+	case tkLParen:
 		p.lex.next()
 		inner, err := p.parseExpr()
 		if err != nil {
 			return nil, err
 		}
-		num, ok := inner.(*NumberLiteral)
-		if !ok {
-			return nil, &ParseError{Msg: "unary minus only supported on numbers", Pos: t.pos}
+		if err := p.expect(tkRParen, ")"); err != nil {
+			return nil, err
 		}
-		num.Value = -num.Value
-		return num, nil
+		return inner, nil
 
 	case tkIdent:
 		// Could be: aggregation, function, or metric name.
@@ -93,15 +150,32 @@ func (p *parser) parseExpr() (Expr, error) {
 
 func (p *parser) parseAggregation(op string) (Expr, error) {
 	p.lex.next() // consume the agg name
-	// Optional `by (l1, l2)` BEFORE the args, e.g., `sum by (status) (rate(...))`.
-	var by []string
-	if t := p.lex.peekTok(); t.kind == tkBy {
+	var by, without []string
+	seen := false
+	// Optional `by (...)` / `without (...)` BEFORE the args, e.g. `sum by (status) (rate(...))`.
+	grouping := func() error {
+		t := p.lex.peekTok()
+		if t.kind != tkBy && t.kind != tkWithout {
+			return nil
+		}
+		if seen {
+			return &ParseError{Msg: "only one by/without clause per aggregation", Pos: t.pos}
+		}
 		p.lex.next()
 		labels, err := p.parseLabelList()
 		if err != nil {
-			return nil, err
+			return err
 		}
-		by = labels
+		seen = true
+		if t.kind == tkBy {
+			by = labels
+		} else {
+			without = labels
+		}
+		return nil
+	}
+	if err := grouping(); err != nil {
+		return nil, err
 	}
 	if err := p.expect(tkLParen, "("); err != nil {
 		return nil, err
@@ -113,19 +187,11 @@ func (p *parser) parseAggregation(op string) (Expr, error) {
 	if err := p.expect(tkRParen, ")"); err != nil {
 		return nil, err
 	}
-	// Optional `by (l1, l2)` AFTER the args, e.g., `sum(rate(...)) by (status)`.
-	if t := p.lex.peekTok(); t.kind == tkBy {
-		p.lex.next()
-		labels, err := p.parseLabelList()
-		if err != nil {
-			return nil, err
-		}
-		by = labels
+	// Optional `by (...)` / `without (...)` AFTER the args, e.g. `sum(rate(...)) without (instance)`.
+	if err := grouping(); err != nil {
+		return nil, err
 	}
-	if t := p.lex.peekTok(); t.kind == tkWithout {
-		return nil, &ParseError{Msg: "without is not supported in this subset; use by", Pos: t.pos}
-	}
-	return &AggregateExpr{Op: op, Inner: inner, By: by}, nil
+	return &AggregateExpr{Op: op, Inner: inner, By: by, Without: without}, nil
 }
 
 func (p *parser) parseFunction(name string) (Expr, error) {

@@ -1,6 +1,7 @@
 package promql
 
 import (
+	"math"
 	"reflect"
 	"testing"
 
@@ -189,18 +190,18 @@ func TestEval_AvgOverTime(t *testing.T) {
 func TestEval_SumByGroup(t *testing.T) {
 	rows := []Series{
 		{
-			Metric: "req",
-			Labels: map[string]string{"status": "200"},
+			Metric:  "req",
+			Labels:  map[string]string{"status": "200"},
 			Samples: []storage.Sample{{Timestamp: 0, Value: 10}, {Timestamp: 60_000, Value: 20}},
 		},
 		{
-			Metric: "req",
-			Labels: map[string]string{"status": "500"},
+			Metric:  "req",
+			Labels:  map[string]string{"status": "500"},
 			Samples: []storage.Sample{{Timestamp: 0, Value: 1}, {Timestamp: 60_000, Value: 3}},
 		},
 		{
-			Metric: "req",
-			Labels: map[string]string{"status": "200"},
+			Metric:  "req",
+			Labels:  map[string]string{"status": "200"},
 			Samples: []storage.Sample{{Timestamp: 0, Value: 100}, {Timestamp: 60_000, Value: 200}},
 		},
 	}
@@ -246,4 +247,115 @@ func absDelta(a, b float64) float64 {
 		return a - b
 	}
 	return b - a
+}
+
+func TestParse_WithoutAndArithmeticPrecedence(t *testing.T) {
+	for _, in := range []string{
+		`sum without (instance) (req)`,
+		`sum(req) without (instance, pod)`,
+		`rate(req[5m]) * 60`,
+		`2 * rate(req[5m]) + 1`,
+		`(a + b) / c`,
+		`-req`,
+		`a / b * c - d`,
+	} {
+		if _, err := Parse(in); err != nil {
+			t.Fatalf("%q: %v", in, err)
+		}
+	}
+	expr, err := Parse(`1 + 2 * 3`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	be := expr.(*BinaryExpr)
+	if be.Op != "+" || be.RHS.(*BinaryExpr).Op != "*" {
+		t.Fatalf("precedence wrong: %#v", expr)
+	}
+	for _, bad := range []string{`sum by (a) without (b) (req)`, `req +`, `* req`} {
+		if _, err := Parse(bad); err == nil {
+			t.Fatalf("%q should not parse", bad)
+		}
+	}
+}
+
+func TestEval_SumWithoutDropsOnlyNamedLabels(t *testing.T) {
+	rows := []Series{
+		{Metric: "req", Labels: map[string]string{"status": "200", "instance": "a"}, Samples: []storage.Sample{{Timestamp: 60_000, Value: 1}}},
+		{Metric: "req", Labels: map[string]string{"status": "200", "instance": "b"}, Samples: []storage.Sample{{Timestamp: 60_000, Value: 2}}},
+		{Metric: "req", Labels: map[string]string{"status": "500", "instance": "a"}, Samples: []storage.Sample{{Timestamp: 60_000, Value: 5}}},
+	}
+	expr, _ := Parse(`sum without (instance) (req)`)
+	r, err := EvalInstant(&fakeEngine{rows: rows}, expr, 60_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]float64{}
+	for _, v := range r.Vector {
+		if _, has := v.Labels["instance"]; has {
+			t.Fatalf("instance label survived without(): %+v", v.Labels)
+		}
+		got[v.Labels["status"]] = v.Value
+	}
+	if got["200"] != 3 || got["500"] != 5 || len(got) != 2 {
+		t.Errorf("got %+v", got)
+	}
+}
+
+func TestEval_ScalarVectorAndVectorVectorArithmetic(t *testing.T) {
+	rows := []Series{
+		{Metric: "a", Labels: map[string]string{"job": "x"}, Samples: []storage.Sample{{Timestamp: 60_000, Value: 10}}},
+		{Metric: "a", Labels: map[string]string{"job": "y"}, Samples: []storage.Sample{{Timestamp: 60_000, Value: 4}}},
+		{Metric: "b", Labels: map[string]string{"job": "x"}, Samples: []storage.Sample{{Timestamp: 60_000, Value: 2}}},
+		{Metric: "b", Labels: map[string]string{"job": "z"}, Samples: []storage.Sample{{Timestamp: 60_000, Value: 7}}},
+	}
+	eng := &fakeEngine{rows: rows}
+	eval := func(q string) []VectorSample {
+		t.Helper()
+		expr, err := Parse(q)
+		if err != nil {
+			t.Fatalf("%q: %v", q, err)
+		}
+		r, err := EvalInstant(eng, expr, 60_000)
+		if err != nil {
+			t.Fatalf("%q: %v", q, err)
+		}
+		return r.Vector
+	}
+	// scalar op scalar
+	if v := eval(`1 + 2 * 3`); len(v) != 1 || v[0].Value != 7 {
+		t.Fatalf("1 + 2 * 3 = %+v", v)
+	}
+	// scalar on the left, vector on the right: metric name dropped, labels kept
+	v := eval(`100 * a`)
+	byJob := map[string]float64{}
+	for _, s := range v {
+		if s.Metric != "" {
+			t.Fatalf("metric name should be dropped after arithmetic: %q", s.Metric)
+		}
+		byJob[s.Labels["job"]] = s.Value
+	}
+	if byJob["x"] != 1000 || byJob["y"] != 400 {
+		t.Fatalf("100 * a = %+v", byJob)
+	}
+	// vector on the left, scalar on the right
+	if v := eval(`a / 2`); len(v) != 2 {
+		t.Fatalf("a / 2 = %+v", v)
+	}
+	// vector / vector: one-to-one on identical labels; y and z unmatched and dropped
+	v = eval(`a / b`)
+	if len(v) != 1 || v[0].Labels["job"] != "x" || v[0].Value != 5 {
+		t.Fatalf("a / b = %+v", v)
+	}
+	// unary minus on a vector
+	if v := eval(`-a`); len(v) != 2 || v[0].Value > 0 {
+		t.Fatalf("-a = %+v", v)
+	}
+	// division by zero is IEEE, not an error
+	if v := eval(`a / 0`); len(v) != 2 || !math.IsInf(v[0].Value, 1) {
+		t.Fatalf("a / 0 = %+v", v)
+	}
+	// a global aggregation acts as a scalar operand
+	if v := eval(`a / sum(a)`); len(v) != 2 {
+		t.Fatalf("a / sum(a) = %+v", v)
+	}
 }

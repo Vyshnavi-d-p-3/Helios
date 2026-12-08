@@ -120,6 +120,9 @@ func evalAt(eng Engine, expr Expr, ts int64) ([]VectorSample, error) {
 
 	case *AggregateExpr:
 		return evalAggregate(eng, e, ts)
+
+	case *BinaryExpr:
+		return evalBinary(eng, e, ts)
 	}
 	return nil, fmt.Errorf("evaluator: unsupported expression %T", expr)
 }
@@ -337,7 +340,7 @@ func evalAggregate(eng Engine, agg *AggregateExpr, ts int64) ([]VectorSample, er
 	groupOrder := []string{}
 
 	for _, s := range inner {
-		gl := groupingLabels(s.Labels, agg.By)
+		gl := groupingLabels(s.Labels, agg.By, agg.Without)
 		gk := serieskey("", gl)
 		g, ok := groups[gk]
 		if !ok {
@@ -396,9 +399,22 @@ type aggGroup struct {
 	values []float64
 }
 
-// groupingLabels returns just the labels named in `by`, or an empty map if
-// `by` is empty (which means: aggregate everything into one group).
-func groupingLabels(in map[string]string, by []string) map[string]string {
+// groupingLabels returns the labels named in `by`; with `without` set it returns every
+// label except those; with neither it returns an empty map (one global group).
+func groupingLabels(in map[string]string, by, without []string) map[string]string {
+	if len(without) > 0 {
+		drop := make(map[string]struct{}, len(without))
+		for _, name := range without {
+			drop[name] = struct{}{}
+		}
+		out := make(map[string]string, len(in))
+		for k, v := range in {
+			if _, skip := drop[k]; !skip && k != "__name__" {
+				out[k] = v
+			}
+		}
+		return out
+	}
 	if len(by) == 0 {
 		return map[string]string{}
 	}
@@ -409,6 +425,100 @@ func groupingLabels(in map[string]string, by []string) map[string]string {
 		}
 	}
 	return out
+}
+
+// evalBinary applies + - * / between scalars and instant vectors.
+//
+// scalar op scalar -> scalar; scalar op vector (either side) -> each sample, metric name
+// dropped; vector op vector -> one-to-one matching on identical label sets (metric name
+// excluded), unmatched samples dropped. Division by zero yields +Inf/-Inf/NaN as in
+// Prometheus (IEEE 754), never an error.
+func evalBinary(eng Engine, be *BinaryExpr, ts int64) ([]VectorSample, error) {
+	lhs, err := evalAt(eng, be.LHS, ts)
+	if err != nil {
+		return nil, err
+	}
+	rhs, err := evalAt(eng, be.RHS, ts)
+	if err != nil {
+		return nil, err
+	}
+	apply := func(a, b float64) float64 {
+		switch be.Op {
+		case "+":
+			return a + b
+		case "-":
+			return a - b
+		case "*":
+			return a * b
+		case "/":
+			return a / b
+		}
+		return math.NaN()
+	}
+	_, lScalar := be.LHS.(*NumberLiteral)
+	_, rScalar := be.RHS.(*NumberLiteral)
+	lScalar = lScalar || isScalarVector(be.LHS, lhs)
+	rScalar = rScalar || isScalarVector(be.RHS, rhs)
+
+	switch {
+	case lScalar && rScalar:
+		if len(lhs) == 0 || len(rhs) == 0 {
+			return nil, nil
+		}
+		return []VectorSample{{Timestamp: ts, Value: apply(lhs[0].Value, rhs[0].Value)}}, nil
+	case lScalar:
+		if len(lhs) == 0 {
+			return nil, nil
+		}
+		out := make([]VectorSample, 0, len(rhs))
+		for _, s := range rhs {
+			out = append(out, VectorSample{Labels: copyLabels(s.Labels), Timestamp: ts, Value: apply(lhs[0].Value, s.Value)})
+		}
+		return out, nil
+	case rScalar:
+		if len(rhs) == 0 {
+			return nil, nil
+		}
+		out := make([]VectorSample, 0, len(lhs))
+		for _, s := range lhs {
+			out = append(out, VectorSample{Labels: copyLabels(s.Labels), Timestamp: ts, Value: apply(s.Value, rhs[0].Value)})
+		}
+		return out, nil
+	}
+
+	// vector / vector: one-to-one on identical label sets
+	right := make(map[string]VectorSample, len(rhs))
+	for _, s := range rhs {
+		k := serieskey("", s.Labels)
+		if _, dup := right[k]; dup {
+			return nil, fmt.Errorf("promql: many-to-one matching not supported (duplicate right side %s)", k)
+		}
+		right[k] = s
+	}
+	out := make([]VectorSample, 0, len(lhs))
+	seenLeft := make(map[string]struct{}, len(lhs))
+	for _, s := range lhs {
+		k := serieskey("", s.Labels)
+		if _, dup := seenLeft[k]; dup {
+			return nil, fmt.Errorf("promql: many-to-one matching not supported (duplicate left side %s)", k)
+		}
+		seenLeft[k] = struct{}{}
+		r, ok := right[k]
+		if !ok {
+			continue
+		}
+		out = append(out, VectorSample{Labels: copyLabels(s.Labels), Timestamp: ts, Value: apply(s.Value, r.Value)})
+	}
+	return out, nil
+}
+
+// isScalarVector reports whether an evaluated operand is a scalar in disguise: a single
+// sample with no labels and no metric, as produced by a global aggregation like sum(x).
+func isScalarVector(expr Expr, v []VectorSample) bool {
+	if _, isNum := expr.(*NumberLiteral); isNum {
+		return true
+	}
+	return len(v) == 1 && v[0].Metric == "" && len(v[0].Labels) == 0
 }
 
 // MatcherToRegex compiles a regex matcher's value. Anchors are added like
