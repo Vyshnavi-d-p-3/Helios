@@ -1,4 +1,11 @@
 // Command helios is the Helios TSDB process entry point.
+//
+// This file imports net/http/pprof for its side effect, which gosec flags
+// (G108) because the import registers pprof handlers on
+// http.DefaultServeMux. Helios never serves DefaultServeMux: the server runs
+// on its own mux, and the only route to those handlers is withPprof, which is
+// wrapped around that mux solely when -pprof is set (default false). The
+// import is inert unless an operator opts in.
 package main
 
 import (
@@ -8,11 +15,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	// G108 flags this import because it registers pprof on
-	// http.DefaultServeMux. Helios never serves DefaultServeMux: the server is
-	// built on its own mux, and the only path to these handlers is withPprof,
-	// which is wrapped around that mux solely when -pprof is set (default
-	// false). The import is therefore inert unless an operator opts in.
 	_ "net/http/pprof" //nolint:gosec // G108: gated behind -pprof; see withPprof
 	"os"
 	"os/signal"
