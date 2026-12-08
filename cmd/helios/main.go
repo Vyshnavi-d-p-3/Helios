@@ -3,8 +3,10 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	_ "net/http/pprof" // register default pprof on http.DefaultServeMux; see withPprof
 	"os"
@@ -97,6 +99,23 @@ func runCompactionBackground(ctx context.Context, eng *engine.Engine, cfg config
 			}
 		}
 	}
+}
+
+// isLoopback reports whether a listen address binds only to the local host.
+// Used to decide whether running without auth or TLS deserves a warning.
+func isLoopback(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	switch host {
+	case "localhost":
+		return true
+	case "", "0.0.0.0", "[::]", "::":
+		return false
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
 }
 
 // Version is set at build time (e.g. -ldflags "-X main.Version=0.1.0").
@@ -205,6 +224,13 @@ func main() {
 	if cfg.Pprof {
 		handler = withPprof(mux)
 	}
+	// Order matters: cap the body before anything reads it, authenticate
+	// before a handler acts, and set headers on every response including the
+	// 401s produced above.
+	handler = api.WithAuth(api.AuthScope(cfg.AuthScope), cfg.AuthToken, handler)
+	handler = api.WithMaxBody(cfg.MaxRequestBytes, handler)
+	handler = api.WithSecurityHeaders(handler)
+
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,
 		Handler:           handler,
@@ -213,13 +239,34 @@ func main() {
 		WriteTimeout:      2 * time.Minute,
 		IdleTimeout:       120 * time.Second,
 	}
+	tlsEnabled := cfg.TLSCertFile != "" && cfg.TLSKeyFile != ""
+	if tlsEnabled {
+		srv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
 
 	go func() {
-		log.Printf("http listening on %s", cfg.HTTPAddr)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		scheme := "http"
+		if tlsEnabled {
+			scheme = "https"
+		}
+		log.Printf("%s listening on %s", scheme, cfg.HTTPAddr)
+		var err error
+		if tlsEnabled {
+			err = srv.ListenAndServeTLS(cfg.TLSCertFile, cfg.TLSKeyFile)
+		} else {
+			err = srv.ListenAndServe()
+		}
+		if err != nil && err != http.ErrServerClosed {
 			log.Fatalf("http: %v", err)
 		}
 	}()
+
+	if cfg.AuthScope == "none" && !isLoopback(cfg.HTTPAddr) {
+		log.Printf("WARNING: -auth-scope=none on a non-loopback address (%s): every endpoint, including ingest and admin, is open to anyone who can reach this port", cfg.HTTPAddr)
+	}
+	if !tlsEnabled && cfg.AuthToken != "" && !isLoopback(cfg.HTTPAddr) {
+		log.Printf("WARNING: bearer token sent over plaintext HTTP on %s; set -tls-cert and -tls-key, or terminate TLS in front of this process", cfg.HTTPAddr)
+	}
 
 	log.Printf("helios %s node=%s mem_points=%d next_wal_seq=%d",
 		Version, cfg.NodeID, eng.MemLen(), eng.NextWALSeq())

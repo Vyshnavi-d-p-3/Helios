@@ -65,6 +65,21 @@ type Config struct {
 	// cause of TSDB OOMs).
 	MaxSeriesPerMetric int
 
+	// AuthToken is the bearer token required on routes covered by AuthScope.
+	// Empty disables authentication entirely.
+	AuthToken string
+
+	// AuthScope is "none", "write" (ingest and admin routes) or "all"
+	// (everything except liveness and readiness probes).
+	AuthScope string
+
+	// TLSCertFile and TLSKeyFile enable HTTPS when both are set.
+	TLSCertFile string
+	TLSKeyFile  string
+
+	// MaxRequestBytes caps any request body. 0 disables the cap.
+	MaxRequestBytes int64
+
 	// Pprof exposes /debug/pprof on the same HTTP port as the API. Default off;
 	// enable only on trusted networks or via a local reverse proxy.
 	Pprof bool
@@ -101,6 +116,8 @@ func DefaultConfig() Config {
 		RetentionPeriod:         30 * 24 * time.Hour, // 30 days
 		RetentionGCTickInterval: 1 * time.Hour,
 		MaxSeriesPerMetric:      100_000,
+		AuthScope:               "none",
+		MaxRequestBytes:         8 << 20,
 		Pprof:                   false,
 		MaxQueryWindow:          90 * 24 * time.Hour,
 		AnomalyEnabled:          false,
@@ -148,6 +165,11 @@ func ParseArgs(fs *flag.FlagSet, args []string) (Config, error) {
 	fs.DurationVar(&cfg.RetentionPeriod, "retention-period", cfg.RetentionPeriod, "Drop data older than this; 0 = unlimited")
 	fs.DurationVar(&cfg.RetentionGCTickInterval, "retention-gc-interval", cfg.RetentionGCTickInterval, "Background SST retention GC period; 0 = off")
 	fs.IntVar(&cfg.MaxSeriesPerMetric, "max-series-per-metric", cfg.MaxSeriesPerMetric, "Per-metric cardinality cap")
+	fs.StringVar(&cfg.AuthToken, "auth-token", cfg.AuthToken, "Bearer token required on protected routes; empty disables auth")
+	fs.StringVar(&cfg.AuthScope, "auth-scope", cfg.AuthScope, "Which routes require the token: none|write|all")
+	fs.StringVar(&cfg.TLSCertFile, "tls-cert", cfg.TLSCertFile, "PEM certificate file; enables HTTPS with -tls-key")
+	fs.StringVar(&cfg.TLSKeyFile, "tls-key", cfg.TLSKeyFile, "PEM private key file; enables HTTPS with -tls-cert")
+	fs.Int64Var(&cfg.MaxRequestBytes, "max-request-bytes", cfg.MaxRequestBytes, "Cap on any request body in bytes; 0 = unlimited")
 	fs.BoolVar(&cfg.Pprof, "pprof", cfg.Pprof, "Expose /debug/pprof (disable on untrusted networks)")
 	fs.DurationVar(&cfg.MaxQueryWindow, "max-query-window", cfg.MaxQueryWindow, "Max time span for /query, /read; 0 = unlimited (risky for public services)")
 	fs.BoolVar(&cfg.AnomalyEnabled, "anomaly-enabled", cfg.AnomalyEnabled, "Enable anomaly detection and SSE stream")
@@ -191,6 +213,10 @@ func (c *Config) applyEnv() {
 	getEnv("HELIOS_HTTP_ADDR", func(v string) { c.HTTPAddr = v })
 	getEnv("HELIOS_RAFT_ADDR", func(v string) { c.RaftAddr = v })
 	getEnv("HELIOS_DATA_DIR", func(v string) { c.DataDir = v })
+	getEnv("HELIOS_AUTH_TOKEN", func(v string) { c.AuthToken = v })
+	getEnv("HELIOS_AUTH_SCOPE", func(v string) { c.AuthScope = v })
+	getEnv("HELIOS_TLS_CERT", func(v string) { c.TLSCertFile = v })
+	getEnv("HELIOS_TLS_KEY", func(v string) { c.TLSKeyFile = v })
 	getEnv("HELIOS_RAFT_DIR", func(v string) { c.RaftDataDir = v })
 	getEnv("HELIOS_LOG_LEVEL", func(v string) { c.LogLevel = v })
 	getEnv("HELIOS_PEERS", func(v string) { c.Peers = splitCSV(v) })
@@ -283,6 +309,25 @@ func (c Config) Validate() error {
 	}
 	if c.WALSyncMode != "immediate" && c.WALSyncMode != "group" && c.WALSyncMode != "batch" {
 		return fmt.Errorf("wal-sync-mode must be 'immediate' or 'group', got %q", c.WALSyncMode)
+	}
+	switch c.AuthScope {
+	case "none", "write", "all":
+	default:
+		return fmt.Errorf("auth-scope must be 'none', 'write' or 'all', got %q", c.AuthScope)
+	}
+	// Failing open on a blank token is the mistake this check exists to stop:
+	// a scope was configured, so the operator meant the routes to be closed.
+	if c.AuthScope != "none" && c.AuthToken == "" {
+		return fmt.Errorf("auth-scope %q requires -auth-token (or HELIOS_AUTH_TOKEN)", c.AuthScope)
+	}
+	if c.AuthToken != "" && len(c.AuthToken) < 16 {
+		return fmt.Errorf("auth-token must be at least 16 characters, got %d", len(c.AuthToken))
+	}
+	if (c.TLSCertFile == "") != (c.TLSKeyFile == "") {
+		return fmt.Errorf("-tls-cert and -tls-key must be set together")
+	}
+	if c.MaxRequestBytes < 0 {
+		return fmt.Errorf("max-request-bytes must be >= 0, got %d", c.MaxRequestBytes)
 	}
 	if c.L0CompactionThreshold < 0 {
 		return fmt.Errorf("l0-compaction-threshold must be >= 0, got %d", c.L0CompactionThreshold)
